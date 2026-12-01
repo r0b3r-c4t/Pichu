@@ -1,5 +1,7 @@
 import {
   DEVICE_METADATA_LIMITS,
+  deviceCredentialRevocationRequestSchema,
+  deviceIdempotencyKeySchema,
   deviceLinkCompletionSchema,
   deviceMetadataUpdateRequestSchema,
   deviceReferenceParamsSchema,
@@ -14,11 +16,16 @@ import {
   memberReactivateRequestSchema,
   memberTransitionRequestSchema,
   publicDeviceChallengeRequestSchema,
+  publicDeviceCompromiseRequestSchema,
+  publicDeviceCredentialRotateChallengeRequestSchema,
+  publicDeviceCredentialRotateRequestSchema,
   publicDeviceRegistrationRequestSchema,
   publicInvitationCreateRequestSchema,
   receivedInvitationListQuerySchema,
+  vehicleDeviceCredentialParamsSchema,
   vehicleDeviceListQuerySchema,
   vehicleDeviceParamsSchema,
+  vehicleDeviceRevocationListQuerySchema,
   vehicleInvitationListQuerySchema,
   VEHICLE_TEXT_LIMITS,
   vehicleArchiveRequestSchema,
@@ -94,6 +101,7 @@ function relaxTrimmedText(schema: unknown, limit: number): unknown {
 const DEVICE_TRIMMED_LIMITS: Readonly<Record<string, number>> = {
   identifier: 128,
   publicKey: 4096,
+  newPublicKey: 4096,
   ...DEVICE_METADATA_LIMITS,
 };
 
@@ -148,6 +156,31 @@ export const deviceChallengeBodySchema = z.union([
 ]);
 export const deviceLinkCompletionBodySchema = deviceLinkCompletionSchema;
 export const deviceRevocationBodySchema = deviceRevocationRequestSchema;
+export const vehicleDeviceCredentialParamsInputSchema = vehicleDeviceCredentialParamsSchema;
+export const deviceCredentialRevocationBodySchema = deviceCredentialRevocationRequestSchema;
+export const deviceCredentialRotateChallengeBodySchema =
+  publicDeviceCredentialRotateChallengeRequestSchema;
+export const deviceCredentialRotateBodySchema = publicDeviceCredentialRotateRequestSchema;
+export const deviceCompromiseBodySchema = z.union([
+  z.undefined(),
+  publicDeviceCompromiseRequestSchema,
+]);
+export const vehicleDeviceRevocationListQueryInputSchema = vehicleDeviceRevocationListQuerySchema;
+export const idempotencyKeyInputSchema = deviceIdempotencyKeySchema;
+export const requiredIdempotencyKeyHeadersJsonSchema = {
+  type: 'object',
+  required: ['idempotency-key'],
+  properties: {
+    'idempotency-key': {
+      type: 'string',
+      minLength: 1,
+      maxLength: 128,
+      pattern: '^[A-Za-z0-9_-]{1,128}$',
+      description:
+        'Mandatory authenticated Idempotency-Key (1-128 chars, [A-Za-z0-9_-]); 24h replay window.',
+    },
+  },
+} as const;
 
 export const emptyObjectSchema = z.strictObject({});
 export const loginBodySchema = loginRequestSchema;

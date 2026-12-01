@@ -71,10 +71,15 @@ import {
   type VerifiedDeviceSnapshot,
 } from '../../src/services/device-client.service.js';
 import {
+  completeVehicleDeviceCredentialRotation,
+  compromiseVehicleDevice,
   getDirectDeviceDetail,
   getVehicleScopedDeviceDetail,
+  issueVehicleDeviceRotationChallenge,
+  listVehicleDeviceRevocations,
   listVehicleDevices,
   revokeVehicleDevice,
+  revokeVehicleDeviceCredential,
   updateVehicleDeviceMetadata,
 } from '../../src/services/vehicle-device.service.js';
 import type { InternalDeviceRecord } from '@pichu/contracts';
@@ -7262,6 +7267,8 @@ test('36. TKT-015 controlled cross-service TOCTOU race and concurrent PATCH vs r
     requestedByUserId: String(memberId),
     requestedByMembershipId: String(membership._id),
     linkedAt: '2026-04-20T00:00:00.000Z',
+    compromisedAt: null,
+    compromisedByUserId: null,
     revokedAt: null,
     revokedByUserId: null,
     revocationReason: null,
@@ -7348,6 +7355,21 @@ test('36. TKT-015 controlled cross-service TOCTOU race and concurrent PATCH vs r
       }
       return toSnapshot(storedState);
     },
+    async revokeDeviceCredential() {
+      throw new Error('unexpected call');
+    },
+    async createRotationChallenge() {
+      throw new Error('unexpected call');
+    },
+    async completeCredentialRotation() {
+      throw new Error('unexpected call');
+    },
+    async compromiseDevice() {
+      throw new Error('unexpected call');
+    },
+    async listDeviceRevocationsBatch() {
+      throw new Error('unexpected call');
+    },
   };
 
   const ctx = {
@@ -7428,4 +7450,381 @@ test('36. TKT-015 controlled cross-service TOCTOU race and concurrent PATCH vs r
     );
   }
   assert.equal(storedState.status, 'REVOKED');
+});
+
+test('37. TKT-017 OWNER-only authority, reauthorization on historical retries, loss of authority, and cursor binding against MongoDB 8', async () => {
+  await resetVehicleCollections();
+  const ownerId = new Types.ObjectId();
+  const delegateId = new Types.ObjectId();
+  const outsiderId = new Types.ObjectId();
+  const vehicle = await createVehicle(ownerId, { name: 'TKT-017 Authority Sedan' });
+  const otherVehicle = await createVehicle(ownerId, { name: 'TKT-017 Secondary Sedan' });
+
+  const invitation = await inviteMember(vehicle._id, ownerId, delegateId, [
+    'vehicle:read',
+    'vehicle:manage',
+    'device:read',
+    'device:link',
+  ]);
+  assert.ok(invitation);
+  const delegateMembership = await acceptInvitation(invitation._id, delegateId);
+  assert.ok(delegateMembership);
+
+  const deviceObjectId = new Types.ObjectId();
+  const deviceId = String(deviceObjectId);
+  const credA = String(new Types.ObjectId());
+  const credB = String(new Types.ObjectId());
+  const revocationA = String(new Types.ObjectId());
+  const revocationB = String(new Types.ObjectId());
+  const challengeId = String(new Types.ObjectId());
+
+  // Grant device:read directly on the device as well: still must NOT unlock OWNER-only TKT-017 ops
+  await createAccessGrant({
+    vehicleId: vehicle._id,
+    membershipId: delegateMembership._id,
+    subjectUserId: delegateId,
+    actorUserId: ownerId,
+    scopeType: 'DEVICE',
+    scopeResourceId: deviceObjectId,
+    channel: 'ONLINE',
+    permissions: ['device:read'],
+    verifiedResourceBinding: createVerifiedExternalResourceBinding({
+      scopeType: 'DEVICE',
+      resourceId: deviceObjectId,
+      vehicleId: vehicle._id,
+      isActive: true,
+    }),
+  });
+
+  const currentRecord: InternalDeviceRecord = {
+    deviceId,
+    vehicleId: String(vehicle._id),
+    identifier: 'esp32-tkt017-auth',
+    status: 'COMPROMISED',
+    operational: false,
+    credential: {
+      credentialId: credB,
+      keyId: 'dk_BBBBBBBBBBBBBBBBBBBBBB',
+      algorithm: 'Ed25519',
+      fingerprint: `sha256:${'b'.repeat(64)}`,
+      status: 'REVOKED',
+      usable: false,
+      activatedAt: '2026-04-20T00:05:00.000Z',
+      expiresAt: null,
+      revokedAt: '2026-04-20T00:08:00.000Z',
+    },
+    connectivity: { lastSeenAt: null },
+    metadata: {
+      name: 'Frozen Node',
+      manufacturer: null,
+      hardwareModel: null,
+      hardwareRevision: null,
+      firmwareVersion: null,
+      serialNumber: null,
+    },
+    requestedByUserId: String(ownerId),
+    requestedByMembershipId: String(new Types.ObjectId()),
+    linkedAt: '2026-04-20T00:01:00.000Z',
+    compromisedAt: '2026-04-20T00:08:00.000Z',
+    compromisedByUserId: String(ownerId),
+    revokedAt: null,
+    revokedByUserId: null,
+    revocationReason: null,
+    createdAt: '2026-04-20T00:00:00.000Z',
+    updatedAt: '2026-04-20T00:08:00.000Z',
+  };
+
+  let upstreamReadCalls = 0;
+  let upstreamProtectedCalls = 0;
+  const toSnapshot = (record: InternalDeviceRecord): VerifiedDeviceSnapshot => ({
+    record: structuredClone(record),
+    publicDetail: toPublicDeviceDetail(record),
+    activeBinding:
+      record.status === 'ACTIVE' && record.operational
+        ? createVerifiedExternalResourceBinding({
+            scopeType: 'DEVICE',
+            resourceId: deviceObjectId,
+            vehicleId: vehicle._id,
+            isActive: true,
+          })
+        : null,
+  });
+
+  const stubClient: DeviceServiceClient = {
+    async registerDevice() {
+      throw new Error('unexpected call');
+    },
+    async getDeviceById(idArg) {
+      upstreamReadCalls += 1;
+      return idArg === deviceId ? toSnapshot(currentRecord) : null;
+    },
+    async listVehicleDevicesBatch() {
+      throw new Error('unexpected call');
+    },
+    async updateDeviceMetadata() {
+      throw new Error('unexpected call');
+    },
+    async createChallenge() {
+      throw new Error('unexpected call');
+    },
+    async completeLink() {
+      throw new Error('unexpected call');
+    },
+    async revokeDevice() {
+      throw new Error('unexpected call');
+    },
+    async revokeDeviceCredential(input) {
+      upstreamProtectedCalls += 1;
+      return {
+        replayed: true,
+        receipt: {
+          operation: 'CREDENTIAL_REVOCATION',
+          deviceId,
+          vehicleId: input.vehicleId,
+          credentialId: input.credentialId,
+          keyId: 'dk_AAAAAAAAAAAAAAAAAAAAAA',
+          fingerprint: `sha256:${'a'.repeat(64)}`,
+          status: 'REVOKED',
+          revocationId: revocationA,
+          revocationTargetType: 'CREDENTIAL',
+          reason: 'CREDENTIAL_ROTATED',
+          actorType: 'USER',
+          revokedAt: '2026-04-20T00:05:00.000Z',
+          created: false,
+        },
+        currentSnapshot: toSnapshot(currentRecord),
+      };
+    },
+    async createRotationChallenge() {
+      upstreamProtectedCalls += 1;
+      throw new Error('unexpected call');
+    },
+    async completeCredentialRotation() {
+      upstreamProtectedCalls += 1;
+      return {
+        replayed: true,
+        receipt: {
+          operation: 'CREDENTIAL_ROTATION',
+          deviceId,
+          vehicleId: String(vehicle._id),
+          previousCredentialId: credA,
+          previousKeyId: 'dk_AAAAAAAAAAAAAAAAAAAAAA',
+          previousFingerprint: `sha256:${'a'.repeat(64)}`,
+          revocationId: revocationA,
+          revocationReason: 'CREDENTIAL_ROTATED',
+          newCredentialId: credB,
+          newKeyId: 'dk_BBBBBBBBBBBBBBBBBBBBBB',
+          newFingerprint: `sha256:${'b'.repeat(64)}`,
+          rotatedAt: '2026-04-20T00:05:00.000Z',
+        },
+        currentSnapshot: toSnapshot(currentRecord),
+      };
+    },
+    async compromiseDevice() {
+      upstreamProtectedCalls += 1;
+      return {
+        replayed: true,
+        receipt: {
+          operation: 'DEVICE_COMPROMISE',
+          deviceId,
+          vehicleId: String(vehicle._id),
+          compromisedAt: '2026-04-20T00:08:00.000Z',
+          credentialRevocationId: revocationB,
+          revokedCredentialId: credB,
+          created: true,
+        },
+        currentSnapshot: toSnapshot(currentRecord),
+      };
+    },
+    async listDeviceRevocationsBatch() {
+      upstreamProtectedCalls += 1;
+      return {
+        items: [
+          {
+            revocationId: revocationB,
+            targetType: 'CREDENTIAL',
+            deviceId,
+            vehicleId: String(vehicle._id),
+            credentialId: credB,
+            fingerprint: `sha256:${'b'.repeat(64)}`,
+            reason: 'SECURITY_COMPROMISE',
+            actorType: 'USER',
+            revokedAt: '2026-04-20T00:08:00.000Z',
+            createdAt: '2026-04-20T00:08:00.000Z',
+          },
+          {
+            revocationId: revocationA,
+            targetType: 'CREDENTIAL',
+            deviceId,
+            vehicleId: String(vehicle._id),
+            credentialId: credA,
+            fingerprint: `sha256:${'a'.repeat(64)}`,
+            reason: 'CREDENTIAL_ROTATED',
+            actorType: 'USER',
+            revokedAt: '2026-04-20T00:05:00.000Z',
+            createdAt: '2026-04-20T00:05:00.000Z',
+          },
+        ],
+        hasMore: true,
+      };
+    },
+  };
+
+  const cursorSecrets = [Buffer.alloc(32, 77)];
+  const ctx = {
+    deviceClient: stubClient,
+    confirmActorVerified: async () => undefined,
+    cursorSecrets,
+  };
+
+  // 1) Delegate with full MEMBER permissions + DEVICE AccessGrant is rejected on all 5 TKT-017 ops (403 FORBIDDEN),
+  //    and outsider receives 404 NOT_FOUND, with ZERO upstream calls on mutations/history.
+  const expectCode = (code: string) => (err: unknown) =>
+    err instanceof VehicleServiceError && err.code === code;
+
+  await assert.rejects(
+    () =>
+      revokeVehicleDeviceCredential(
+        vehicle._id,
+        deviceObjectId,
+        new Types.ObjectId(credA),
+        delegateId,
+        { reason: 'ADMINISTRATIVE', idempotencyKey: 'idem-del-1' },
+        ctx,
+      ),
+    expectCode('FORBIDDEN'),
+  );
+  await assert.rejects(
+    () =>
+      issueVehicleDeviceRotationChallenge(
+        vehicle._id,
+        deviceObjectId,
+        delegateId,
+        { newPublicKey: 'B'.repeat(43) },
+        ctx,
+      ),
+    expectCode('FORBIDDEN'),
+  );
+  await assert.rejects(
+    () =>
+      completeVehicleDeviceCredentialRotation(
+        vehicle._id,
+        deviceObjectId,
+        delegateId,
+        {
+          challengeId,
+          challenge: 'ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8',
+          newPublicKey: 'B'.repeat(43),
+          previousSignature: 'A'.repeat(86),
+          newSignature: 'B'.repeat(86),
+          idempotencyKey: 'idem-del-2',
+        },
+        ctx,
+      ),
+    expectCode('FORBIDDEN'),
+  );
+  await assert.rejects(
+    () =>
+      compromiseVehicleDevice(
+        vehicle._id,
+        deviceObjectId,
+        delegateId,
+        { idempotencyKey: 'idem-del-3' },
+        ctx,
+      ),
+    expectCode('FORBIDDEN'),
+  );
+  await assert.rejects(
+    () => listVehicleDeviceRevocations(vehicle._id, deviceObjectId, delegateId, { limit: 1 }, ctx),
+    expectCode('FORBIDDEN'),
+  );
+  const readsBeforeOutsider = upstreamReadCalls;
+  await assert.rejects(
+    () =>
+      compromiseVehicleDevice(
+        vehicle._id,
+        deviceObjectId,
+        outsiderId,
+        { idempotencyKey: 'idem-out-1' },
+        ctx,
+      ),
+    expectCode('NOT_FOUND'),
+  );
+  assert.equal(
+    upstreamProtectedCalls,
+    0,
+    'non-OWNER never reaches protected Device mutations/history',
+  );
+  assert.equal(upstreamReadCalls, readsBeforeOutsider, 'outsider triggers zero upstream reads');
+
+  // 2) Authorized OWNER idempotent replay succeeds even when device is now COMPROMISED (or REVOKED),
+  //    returning the immutable receipt alongside live currentDevice and zero active evidence.
+  const replayedRot = await completeVehicleDeviceCredentialRotation(
+    vehicle._id,
+    deviceObjectId,
+    ownerId,
+    {
+      challengeId,
+      challenge: 'ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8',
+      newPublicKey: 'B'.repeat(43),
+      previousSignature: 'A'.repeat(86),
+      newSignature: 'B'.repeat(86),
+      idempotencyKey: 'idem-owner-rot',
+    },
+    ctx,
+  );
+  assert.equal(replayedRot.replayed, true);
+  assert.equal(replayedRot.receipt.newCredentialId, credB);
+  assert.equal(replayedRot.currentDevice.status, 'COMPROMISED');
+  assert.equal(replayedRot.currentDevice.operational, false);
+
+  // 3) Encrypted keyset cursor is bound to (actorUserId, vehicleId, deviceId)
+  const histPage = await listVehicleDeviceRevocations(
+    vehicle._id,
+    deviceObjectId,
+    ownerId,
+    { limit: 2 },
+    ctx,
+  );
+  assert.equal(histPage.revocations.length, 2);
+  assert.ok(histPage.nextCursor);
+
+  await assert.rejects(
+    () =>
+      listVehicleDeviceRevocations(
+        otherVehicle._id,
+        deviceObjectId,
+        ownerId,
+        { limit: 2, cursor: histPage.nextCursor ?? undefined },
+        ctx,
+      ),
+    expectCode('VALIDATION_ERROR'),
+  );
+
+  // 4) Once the vehicle is ARCHIVED, even the former canonical OWNER loses authority to replay receipts
+  await archiveVehicle({ vehicleId: vehicle._id, actorUserId: ownerId });
+  const callsBeforeArchivedReplay = upstreamReadCalls + upstreamProtectedCalls;
+  await assert.rejects(
+    () =>
+      completeVehicleDeviceCredentialRotation(
+        vehicle._id,
+        deviceObjectId,
+        ownerId,
+        {
+          challengeId,
+          challenge: 'ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8',
+          newPublicKey: 'B'.repeat(43),
+          previousSignature: 'A'.repeat(86),
+          newSignature: 'B'.repeat(86),
+          idempotencyKey: 'idem-owner-rot',
+        },
+        ctx,
+      ),
+    expectCode('NOT_FOUND'),
+  );
+  assert.equal(
+    upstreamReadCalls + upstreamProtectedCalls,
+    callsBeforeArchivedReplay,
+    'archived vehicle blocks idempotent receipt replay before reaching Device',
+  );
 });

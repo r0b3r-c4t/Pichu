@@ -18,6 +18,7 @@ export interface SignedHeadersOptions {
   readonly requestId?: string;
   readonly deadline?: number;
   readonly now?: number;
+  readonly idempotencyKey?: string;
 }
 
 export class OutboundDeadlineExceededError extends Error {
@@ -73,6 +74,9 @@ export function signedHeaders(
     'x-nonce': generateNonce(),
     'x-request-id': requestId,
     'x-internal-deadline': String(effectiveDeadline),
+    ...(options.idempotencyKey && VALID_INTERNAL_ID_REGEX.test(options.idempotencyKey)
+      ? { 'idempotency-key': options.idempotencyKey }
+      : {}),
     ...(authorization ? { authorization } : {}),
     ...(body.byteLength ? { 'content-type': 'application/json' as const } : {}),
   };
@@ -133,6 +137,7 @@ export async function executeSignedInternalRequest(
     method: 'GET' | 'POST' | 'PATCH';
     path: string;
     body?: Buffer;
+    idempotencyKey?: string;
   },
 ): Promise<HttpsJsonResponse> {
   const principal = getInternalPrincipal(request);
@@ -170,6 +175,7 @@ export async function executeSignedInternalRequest(
         requestId: principal.requestId,
         deadline,
         now,
+        ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey } : {}),
       },
     );
 

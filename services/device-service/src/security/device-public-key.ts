@@ -1,5 +1,10 @@
 import { createHash, createPublicKey, verify, type KeyObject } from 'node:crypto';
-import { DEVICE_LINK_PROTOCOL_VERSION } from '@pichu/contracts';
+import {
+  DEVICE_CREDENTIAL_ROTATION_PROOF_ROLES,
+  DEVICE_CREDENTIAL_ROTATION_PROTOCOL_VERSION,
+  DEVICE_LINK_PROTOCOL_VERSION,
+  type DeviceCredentialRotationProofRole,
+} from '@pichu/contracts';
 
 /**
  * DER prefix of an Ed25519 SubjectPublicKeyInfo (RFC 8410): SEQUENCE { SEQUENCE { OID 1.3.101.112 },
@@ -43,6 +48,19 @@ export interface DeviceLinkProofMessageFields {
   readonly challenge: string;
 }
 
+export interface DeviceCredentialRotationProofMessageFields {
+  readonly proofRole: DeviceCredentialRotationProofRole;
+  readonly deviceId: string;
+  readonly vehicleId: string;
+  readonly actorUserId: string;
+  readonly actorMembershipId: string;
+  readonly previousCredentialId: string;
+  readonly previousFingerprint: string;
+  readonly newFingerprint: string;
+  readonly challengeId: string;
+  readonly challenge: string;
+}
+
 export function fingerprintSpkiDer(der: Buffer): string {
   return `sha256:${createHash('sha256').update(der).digest('hex')}`;
 }
@@ -78,6 +96,58 @@ export function buildDeviceLinkProofMessage(fields: DeviceLinkProofMessageFields
     fields.vehicleId,
     fields.credentialId,
     fields.requestedByUserId,
+    fields.challengeId,
+    fields.challenge,
+  ].join('\n');
+  return Buffer.from(canonical, 'utf8');
+}
+
+/**
+ * Reconstructs the canonical 11-line UTF-8 domain-separated credential rotation message:
+ *
+ *   pichu-device-cred-rotate-v1
+ *   <proofRole>
+ *   <deviceId>
+ *   <vehicleId>
+ *   <actorUserId>
+ *   <actorMembershipId>
+ *   <previousCredentialId>
+ *   <previousFingerprint>
+ *   <newFingerprint>
+ *   <challengeId>
+ *   <challenge>
+ *
+ * Lines are joined with LF (`\n`, 0x0A) with no trailing newline. Role separation prevents a
+ * single signature or key from satisfying both continuity and new-key possession proofs.
+ */
+export function buildDeviceCredentialRotationProofMessage(
+  fields: DeviceCredentialRotationProofMessageFields,
+): Buffer {
+  if (
+    !(DEVICE_CREDENTIAL_ROTATION_PROOF_ROLES as readonly string[]).includes(fields.proofRole) ||
+    !OBJECT_ID_HEX_PATTERN.test(fields.deviceId) ||
+    !OBJECT_ID_HEX_PATTERN.test(fields.vehicleId) ||
+    !OBJECT_ID_HEX_PATTERN.test(fields.actorUserId) ||
+    !OBJECT_ID_HEX_PATTERN.test(fields.actorMembershipId) ||
+    !OBJECT_ID_HEX_PATTERN.test(fields.previousCredentialId) ||
+    !DEVICE_KEY_FINGERPRINT_PATTERN.test(fields.previousFingerprint) ||
+    !DEVICE_KEY_FINGERPRINT_PATTERN.test(fields.newFingerprint) ||
+    fields.previousFingerprint === fields.newFingerprint ||
+    !OBJECT_ID_HEX_PATTERN.test(fields.challengeId) ||
+    !CANONICAL_CHALLENGE_NONCE_PATTERN.test(fields.challenge)
+  ) {
+    throw new Error('Invalid canonical device credential rotation proof fields');
+  }
+  const canonical = [
+    DEVICE_CREDENTIAL_ROTATION_PROTOCOL_VERSION,
+    fields.proofRole,
+    fields.deviceId,
+    fields.vehicleId,
+    fields.actorUserId,
+    fields.actorMembershipId,
+    fields.previousCredentialId,
+    fields.previousFingerprint,
+    fields.newFingerprint,
     fields.challengeId,
     fields.challenge,
   ].join('\n');

@@ -80,6 +80,7 @@ test('every internal Device data endpoint admits only vehicle-service and never 
 
   const deviceId = String(new Types.ObjectId());
   const vehicleId = String(new Types.ObjectId());
+  const credentialId = String(new Types.ObjectId());
 
   const operations: Array<{ method: 'GET' | 'POST' | 'PATCH'; url: string; body?: unknown }> = [
     { method: 'POST', url: '/internal/devices/register', body: {} },
@@ -89,6 +90,19 @@ test('every internal Device data endpoint admits only vehicle-service and never 
     { method: 'POST', url: `/internal/devices/${deviceId}/challenge`, body: {} },
     { method: 'POST', url: `/internal/devices/${deviceId}/link`, body: {} },
     { method: 'POST', url: `/internal/devices/${deviceId}/revoke`, body: {} },
+    {
+      method: 'POST',
+      url: `/internal/devices/${deviceId}/credentials/${credentialId}/revoke`,
+      body: {},
+    },
+    {
+      method: 'POST',
+      url: `/internal/devices/${deviceId}/credentials/rotate/challenge`,
+      body: {},
+    },
+    { method: 'POST', url: `/internal/devices/${deviceId}/credentials/rotate`, body: {} },
+    { method: 'POST', url: `/internal/devices/${deviceId}/compromise`, body: {} },
+    { method: 'GET', url: `/internal/devices/${deviceId}/revocations` },
   ];
 
   for (const op of operations) {
@@ -170,7 +184,10 @@ test('internal registration rejects private keys and unknown fields before persi
   context.after(async () => app.close());
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const path = '/internal/devices/register';
-  const send = (body: Record<string, unknown>, sender = 'vehicle-service') => {
+  const send = (
+    body: Record<string, unknown>,
+    sender: 'vehicle-service' | 'api-gateway' = 'vehicle-service',
+  ) => {
     const payload = Buffer.from(JSON.stringify(body));
     return app.inject({
       method: 'POST',
@@ -254,16 +271,24 @@ test('Swagger documents exactly the routes that exist', async (context) => {
     'GET /health',
     'GET /health/ready',
     'GET /internal/devices/{deviceId}',
+    'GET /internal/devices/{deviceId}/revocations',
     'GET /internal/vehicles/{vehicleId}/devices',
     'PATCH /internal/devices/{deviceId}',
     'POST /internal/devices/register',
     'POST /internal/devices/{deviceId}/challenge',
+    'POST /internal/devices/{deviceId}/compromise',
+    'POST /internal/devices/{deviceId}/credentials/rotate',
+    'POST /internal/devices/{deviceId}/credentials/rotate/challenge',
+    'POST /internal/devices/{deviceId}/credentials/{credentialId}/revoke',
     'POST /internal/devices/{deviceId}/link',
     'POST /internal/devices/{deviceId}/revoke',
   ]);
   for (const { method, path } of documented) {
     assert.ok(method === 'GET' || method === 'POST' || method === 'PATCH');
-    const url = path.replace('{deviceId}', ':deviceId').replace('{vehicleId}', ':vehicleId');
+    const url = path
+      .replace('{deviceId}', ':deviceId')
+      .replace('{vehicleId}', ':vehicleId')
+      .replace('{credentialId}', ':credentialId');
     assert.equal(app.hasRoute({ method, url }), true, `${method} ${path}`);
   }
   assert.equal(Object.hasOwn(spec.paths, '/devices/{deviceId}'), false);
@@ -281,4 +306,72 @@ test('Swagger documents exactly the routes that exist', async (context) => {
     .parse(spec.paths['/internal/devices/register']).post.requestBody.content['application/json']
     .example.publicKey;
   assert.doesNotThrow(() => parseDevicePublicKey(example), 'the documented example is accepted');
+});
+
+test('internal credential revoke, rotate and compromise require signed Idempotency-Key while earlier routes stay unaffected', async (context) => {
+  const app = createDeviceTestApp();
+  context.after(async () => app.close());
+
+  const deviceId = String(new Types.ObjectId());
+  const credentialId = String(new Types.ObjectId());
+  const vehicleId = String(new Types.ObjectId());
+  const userId = String(new Types.ObjectId());
+  const membershipId = String(new Types.ObjectId());
+
+  const mandatoryRoutes = [
+    {
+      url: `/internal/devices/${deviceId}/credentials/${credentialId}/revoke`,
+      body: { vehicleId, userId, membershipId, reason: 'SECURITY_COMPROMISE' },
+    },
+    {
+      url: `/internal/devices/${deviceId}/credentials/rotate`,
+      body: {
+        vehicleId,
+        userId,
+        membershipId,
+        challengeId: String(new Types.ObjectId()),
+        challenge: `${'A'.repeat(42)}A`,
+        newPublicKey:
+          '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAKay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=\n-----END PUBLIC KEY-----\n',
+        previousSignature: `${'A'.repeat(85)}A`,
+        newSignature: `${'A'.repeat(85)}A`,
+      },
+    },
+    {
+      url: `/internal/devices/${deviceId}/compromise`,
+      body: { vehicleId, userId, membershipId },
+    },
+  ];
+
+  for (const route of mandatoryRoutes) {
+    const payload = Buffer.from(JSON.stringify(route.body));
+    // Missing Idempotency-Key -> 400 before touching database
+    const missing = await app.inject({
+      method: 'POST',
+      url: route.url,
+      payload,
+      headers: v2Headers(payload, 'POST', route.url, 'vehicle-service'),
+    });
+    assert.equal(missing.statusCode, 400, `missing Idempotency-Key on ${route.url}`);
+    assert.equal(missing.json().error, 'VALIDATION_ERROR');
+
+    // Malformed Idempotency-Key -> 400 at internal-auth header parser
+    const signed = v2Headers(payload, 'POST', route.url, 'vehicle-service');
+    const malformed = await app.inject({
+      method: 'POST',
+      url: route.url,
+      payload,
+      headers: { ...signed, 'idempotency-key': 'invalid spaces!' },
+    });
+    assert.equal(malformed.statusCode, 400, `malformed Idempotency-Key on ${route.url}`);
+
+    // Unauthenticated (unsigned) Idempotency-Key injected after signing -> 401
+    const unsignedIdem = await app.inject({
+      method: 'POST',
+      url: route.url,
+      payload,
+      headers: { ...signed, 'idempotency-key': 'valid-idem-key' },
+    });
+    assert.equal(unsignedIdem.statusCode, 401, `unsigned Idempotency-Key on ${route.url}`);
+  }
 });

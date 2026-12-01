@@ -32,6 +32,7 @@ export interface InternalPrincipal {
   readonly nonce: string;
   readonly timestamp: number;
   readonly deadline: number;
+  readonly idempotencyKey?: string;
 }
 
 export interface OperationPolicy {

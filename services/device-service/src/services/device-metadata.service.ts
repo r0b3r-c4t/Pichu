@@ -7,7 +7,7 @@ import {
 } from '@pichu/contracts';
 import { runInDeviceTransaction } from '../database/transaction.js';
 import { DeviceModel } from '../models/device.model.js';
-import { DeviceServiceError } from './device-errors.js';
+import { DeviceServiceError, resolveAttemptNow, type DeviceClockOptions } from './device-errors.js';
 import { loadInternalDeviceInSession } from './device-query.service.js';
 
 const OBJECT_ID_PATTERN = /^[a-f0-9]{24}$/;
@@ -20,11 +20,12 @@ export interface UpdateDeviceMetadataInput {
 
 /**
  * Partially updates descriptive metadata on a PENDING or ACTIVE device belonging to `vehicleId`.
- * REVOKED devices are terminal and reject metadata updates (`DEVICE_REVOKED`).
+ * COMPROMISED devices freeze metadata (`DEVICE_COMPROMISED`) and REVOKED devices are terminal
+ * (`DEVICE_REVOKED`).
  */
 export async function updateDeviceMetadata(
   input: UpdateDeviceMetadataInput,
-  options: { now?: Date } = {},
+  options: DeviceClockOptions = {},
 ): Promise<InternalDeviceRecord> {
   if (!OBJECT_ID_PATTERN.test(input.deviceId) || !OBJECT_ID_PATTERN.test(input.vehicleId)) {
     throw new DeviceServiceError('DEVICE_NOT_FOUND', 'Device not found');
@@ -32,7 +33,6 @@ export async function updateDeviceMetadata(
   const parsedMetadata = deviceMetadataUpdateRequestSchema.parse(input.metadata);
   const deviceId = new Types.ObjectId(input.deviceId);
   const vehicleId = new Types.ObjectId(input.vehicleId);
-  const now = options.now ?? new Date();
 
   const setPaths: Record<string, string | null> = {};
   for (const field of DEVICE_METADATA_FIELDS) {
@@ -43,6 +43,7 @@ export async function updateDeviceMetadata(
   }
 
   return runInDeviceTransaction(async (session) => {
+    const now = resolveAttemptNow(options);
     const existing = await DeviceModel.findById(deviceId).session(session);
     if (!existing || !existing.vehicleId?.equals(vehicleId)) {
       throw new DeviceServiceError('DEVICE_NOT_FOUND', 'Device not found');
@@ -54,12 +55,17 @@ export async function updateDeviceMetadata(
     ) {
       throw new DeviceServiceError('DEVICE_REVOKED', 'Revoked devices cannot be modified');
     }
+    if (existing.status === 'COMPROMISED' || existing.compromisedAt !== null) {
+      throw new DeviceServiceError('DEVICE_COMPROMISED', 'Compromised devices freeze metadata');
+    }
 
     const updated = await DeviceModel.updateOne(
       {
         _id: deviceId,
         vehicleId,
         status: { $in: ['PENDING', 'ACTIVE'] },
+        compromisedAt: null,
+        compromisedByUserId: null,
         revokedAt: null,
         revocationId: null,
       },
@@ -67,7 +73,7 @@ export async function updateDeviceMetadata(
       { session },
     );
     if (updated.matchedCount !== 1) {
-      throw new DeviceServiceError('DEVICE_REVOKED', 'Revoked devices cannot be modified');
+      throw new DeviceServiceError('DEVICE_REVOKED', 'Device cannot be modified in current state');
     }
 
     const record = await loadInternalDeviceInSession(deviceId, session, now);

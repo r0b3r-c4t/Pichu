@@ -15,11 +15,16 @@ import {
   bearerAuthorizationSchema,
   deviceBodyJsonSchema,
   deviceChallengeBodySchema,
+  deviceCompromiseBodySchema,
+  deviceCredentialRevocationBodySchema,
+  deviceCredentialRotateBodySchema,
+  deviceCredentialRotateChallengeBodySchema,
   deviceIdParamsInputSchema,
   deviceLinkCompletionBodySchema,
   deviceMetadataUpdateBodySchema,
   deviceRegistrationBodySchema,
   deviceRevocationBodySchema,
+  idempotencyKeyInputSchema,
   invitationAcceptBodySchema,
   invitationCreateBodySchema,
   invitationIdParamsInputSchema,
@@ -33,8 +38,11 @@ import {
   memberReactivateBodySchema,
   memberTransitionBodySchema,
   receivedInvitationListQueryInputSchema,
+  requiredIdempotencyKeyHeadersJsonSchema,
+  vehicleDeviceCredentialParamsInputSchema,
   vehicleDeviceListQueryInputSchema,
   vehicleDeviceParamsInputSchema,
+  vehicleDeviceRevocationListQueryInputSchema,
   vehicleInvitationListQueryInputSchema,
   passwordResetConfirmBodySchema,
   passwordResetRequestBodySchema,
@@ -70,10 +78,15 @@ import {
   vehicleCreateResponseSchema,
   vehicleDetailResponseSchema,
   vehicleDeviceChallengeResponseSchema,
+  vehicleDeviceCompromiseResponseSchema,
+  vehicleDeviceCredentialRevokeResponseSchema,
+  vehicleDeviceCredentialRotateChallengeResponseSchema,
+  vehicleDeviceCredentialRotateResponseSchema,
   vehicleDeviceLinkResponseSchema,
   vehicleDeviceListResponseSchema,
   vehicleDeviceMetadataUpdateResponseSchema,
   vehicleDeviceRegistrationResponseSchema,
+  vehicleDeviceRevocationListResponseSchema,
   vehicleDeviceRevokeResponseSchema,
   vehicleListResponseSchema,
   vehicleUpdateResponseSchema,
@@ -375,7 +388,10 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
       reply.header('vary', 'Origin');
       reply.header('access-control-allow-credentials', 'true');
       reply.header('access-control-allow-methods', 'GET,POST,PATCH,DELETE,OPTIONS');
-      reply.header('access-control-allow-headers', 'authorization,content-type,x-request-id');
+      reply.header(
+        'access-control-allow-headers',
+        'authorization,content-type,x-request-id,idempotency-key',
+      );
       reply.header('access-control-expose-headers', 'x-request-id,retry-after');
     }
     if (request.method === 'OPTIONS') {
@@ -1750,6 +1766,7 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
       createdAt: '2026-11-26T12:00:00.000Z',
       updatedAt: '2026-11-26T12:00:00.000Z',
       linkedAt: null,
+      compromisedAt: null,
       revokedAt: null,
       revocationReason: null,
     };
@@ -1956,8 +1973,8 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
           summary: 'Partially update descriptive device metadata (verified email required)',
           description:
             'Restricted to canonical OWNER or active MEMBER with base vehicle:manage. ' +
-            'null clears a field; omitted preserves its value; empty PATCH and REVOKED devices ' +
-            'are rejected.',
+            'null clears a field; omitted preserves its value; empty PATCH, COMPROMISED and ' +
+            'REVOKED devices are rejected.',
           security: [{ bearerAuth: [] }],
           params: jsonSchema(vehicleDeviceParamsInputSchema),
           body: deviceBodyJsonSchema(jsonSchema(deviceMetadataUpdateBodySchema), {
@@ -2114,9 +2131,10 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
           tags: ['Devices'],
           summary: 'Irreversibly revoke a vehicle device (verified email required)',
           description:
-            'Canonical OWNER exclusively for administrative revocation of PENDING or ACTIVE ' +
-            'devices. The original requester under their original active membership may cancel ' +
-            'their own PENDING device with REGISTRATION_CANCELLED.',
+            'Canonical OWNER exclusively for administrative revocation of PENDING, ACTIVE or ' +
+            'COMPROMISED devices (administrative reasons exclude CREDENTIAL_ROTATED). The ' +
+            'original requester under their original active membership may cancel their own ' +
+            'PENDING device with REGISTRATION_CANCELLED.',
           security: [{ bearerAuth: [] }],
           params: jsonSchema(vehicleDeviceParamsInputSchema),
           body: jsonSchema(deviceRevocationBodySchema),
@@ -2157,6 +2175,381 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
           'POST',
           `/vehicles/${params.data.vehicleId}/devices/${params.data.deviceId}/revoke`,
           body.data,
+        );
+      },
+    );
+
+    type VehicleDeviceCredentialRoute = {
+      Params: { vehicleId: string; deviceId: string; credentialId: string };
+    };
+
+    const deviceCredentialRotationChallengeExample = {
+      protocol: 'pichu-device-cred-rotate-v1' as const,
+      challengeId: '507f1f77bcf86cd799439019',
+      deviceId: deviceDetailExample.deviceId,
+      vehicleId: vehicleResponseExample.id,
+      actorUserId: vehicleResponseExample.ownerUserId,
+      actorMembershipId: '507f1f77bcf86cd799439024',
+      previousCredentialId: deviceDetailExample.credential.credentialId,
+      previousFingerprint: deviceDetailExample.credential.fingerprint,
+      newFingerprint: `sha256:${'b'.repeat(64)}`,
+      challenge: 'ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8',
+      expiresAt: '2026-11-26T12:05:00.000Z',
+    };
+
+    app.post<VehicleDeviceCredentialRoute>(
+      '/api/vehicles/:vehicleId/devices/:deviceId/credentials/:credentialId/revoke',
+      {
+        schema: {
+          tags: ['Devices'],
+          summary:
+            'Irreversibly revoke an individual device credential (OWNER only, Idempotency-Key required)',
+          description:
+            'Canonical OWNER of an ACTIVE vehicle exclusively. Requires Idempotency-Key (24h ' +
+            'authenticated replay window; 409 IDEMPOTENCY_KEY_CONFLICT on context/payload ' +
+            'mismatch). Distinguishes current vs historical credential revocation without ' +
+            'revoking a newer active credential or consuming CREDENTIAL_ROTATED.',
+          security: [{ bearerAuth: [] }],
+          headers: requiredIdempotencyKeyHeadersJsonSchema,
+          params: jsonSchema(vehicleDeviceCredentialParamsInputSchema),
+          body: jsonSchema(deviceCredentialRevocationBodySchema),
+          response: {
+            ...vehicleCommonErrors,
+            403: deviceAuthorityErrorResponse,
+            404: vehicleNotFoundErrorResponse,
+            409: deviceConflictErrorResponse,
+            200: {
+              ...jsonSchema(vehicleDeviceCredentialRevokeResponseSchema),
+              example: {
+                deviceId: deviceDetailExample.deviceId,
+                credentialId: deviceDetailExample.credential.credentialId,
+                replayed: false,
+                receipt: {
+                  operation: 'CREDENTIAL_REVOCATION',
+                  deviceId: deviceDetailExample.deviceId,
+                  vehicleId: vehicleResponseExample.id,
+                  credentialId: deviceDetailExample.credential.credentialId,
+                  keyId: deviceDetailExample.credential.keyId,
+                  fingerprint: deviceDetailExample.credential.fingerprint,
+                  status: 'REVOKED',
+                  revocationId: '507f1f77bcf86cd799439020',
+                  revocationTargetType: 'CREDENTIAL',
+                  reason: 'ADMINISTRATIVE',
+                  actorType: 'USER',
+                  revokedAt: '2026-11-26T12:08:00.000Z',
+                  created: true,
+                },
+                currentDevice: {
+                  ...deviceDetailExample,
+                  status: 'ACTIVE',
+                  operational: false,
+                  linkedAt: '2026-11-26T12:02:00.000Z',
+                  credential: {
+                    ...deviceDetailExample.credential,
+                    status: 'REVOKED',
+                    usable: false,
+                    revokedAt: '2026-11-26T12:08:00.000Z',
+                  },
+                },
+                message: 'Device credential revoked',
+                requestId: 'request-1',
+              },
+            },
+          },
+        },
+      },
+      async (request, reply) => {
+        const idempotencyKey = idempotencyKeyInputSchema.safeParse(
+          request.headers['idempotency-key'],
+        );
+        if (!idempotencyKey.success)
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Missing or invalid Idempotency-Key header',
+          });
+        const params = vehicleDeviceCredentialParamsInputSchema.safeParse(request.params);
+        const body = deviceCredentialRevocationBodySchema.safeParse(request.body);
+        if (!params.success || !body.success || !zodEmptyQuery(request.query))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid credential revocation request',
+          });
+        return proxyVehicle(
+          request,
+          reply,
+          'POST',
+          `/vehicles/${params.data.vehicleId}/devices/${params.data.deviceId}/credentials/${params.data.credentialId}/revoke`,
+          body.data,
+        );
+      },
+    );
+
+    app.post<VehicleDeviceRoute>(
+      '/api/vehicles/:vehicleId/devices/:deviceId/credentials/rotate/challenge',
+      {
+        schema: {
+          tags: ['Devices'],
+          summary: 'Issue a single-use dual-signature credential rotation challenge (OWNER only)',
+          description:
+            'Canonical OWNER of an ACTIVE vehicle exclusively. Requires an ACTIVE device with ' +
+            'a usable previous credential and a globally unique Ed25519 newPublicKey. Does not ' +
+            'revoke or activate credentials until rotation confirmation.',
+          security: [{ bearerAuth: [] }],
+          params: jsonSchema(vehicleDeviceParamsInputSchema),
+          body: deviceBodyJsonSchema(jsonSchema(deviceCredentialRotateChallengeBodySchema)),
+          response: {
+            ...vehicleCommonErrors,
+            403: deviceAuthorityErrorResponse,
+            404: vehicleNotFoundErrorResponse,
+            409: deviceConflictErrorResponse,
+            201: {
+              ...jsonSchema(vehicleDeviceCredentialRotateChallengeResponseSchema),
+              example: {
+                challengeId: deviceCredentialRotationChallengeExample.challengeId,
+                status: 'ACTIVE',
+                message: 'Device credential rotation challenge issued',
+                data: deviceCredentialRotationChallengeExample,
+                requestId: 'request-1',
+              },
+            },
+          },
+        },
+      },
+      async (request, reply) => {
+        const params = vehicleDeviceParamsInputSchema.safeParse(request.params);
+        const body = deviceCredentialRotateChallengeBodySchema.safeParse(request.body);
+        if (!params.success || !body.success || !zodEmptyQuery(request.query))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid credential rotation challenge request',
+          });
+        return proxyVehicle(
+          request,
+          reply,
+          'POST',
+          `/vehicles/${params.data.vehicleId}/devices/${params.data.deviceId}/credentials/rotate/challenge`,
+          body.data,
+        );
+      },
+    );
+
+    app.post<VehicleDeviceRoute>(
+      '/api/vehicles/:vehicleId/devices/:deviceId/credentials/rotate',
+      {
+        schema: {
+          tags: ['Devices'],
+          summary:
+            'Confirm atomic Ed25519 credential rotation via dual proof (OWNER only, Idempotency-Key required)',
+          description:
+            'Canonical OWNER of an ACTIVE vehicle exclusively. Verifies dual Ed25519 signatures ' +
+            'under pichu-device-cred-rotate-v1 (continuity-previous-credential and ' +
+            'possession-new-credential), atomically revokes the previous credential with ' +
+            'CREDENTIAL_ROTATED, activates the new credential with expiresAt: null, and persists ' +
+            'an immutable receipt separate from currentDevice.',
+          security: [{ bearerAuth: [] }],
+          headers: requiredIdempotencyKeyHeadersJsonSchema,
+          params: jsonSchema(vehicleDeviceParamsInputSchema),
+          body: deviceBodyJsonSchema(jsonSchema(deviceCredentialRotateBodySchema)),
+          response: {
+            ...vehicleCommonErrors,
+            403: deviceAuthorityErrorResponse,
+            404: vehicleNotFoundErrorResponse,
+            409: deviceConflictErrorResponse,
+            200: {
+              ...jsonSchema(vehicleDeviceCredentialRotateResponseSchema),
+              example: {
+                deviceId: deviceDetailExample.deviceId,
+                replayed: false,
+                receipt: {
+                  operation: 'CREDENTIAL_ROTATION',
+                  deviceId: deviceDetailExample.deviceId,
+                  vehicleId: vehicleResponseExample.id,
+                  previousCredentialId: deviceDetailExample.credential.credentialId,
+                  previousKeyId: deviceDetailExample.credential.keyId,
+                  previousFingerprint: deviceDetailExample.credential.fingerprint,
+                  revocationId: '507f1f77bcf86cd799439022',
+                  revocationReason: 'CREDENTIAL_ROTATED',
+                  newCredentialId: '507f1f77bcf86cd799439021',
+                  newKeyId: 'dk_BBBBBBBBBBBBBBBBBBBBBB',
+                  newFingerprint: `sha256:${'b'.repeat(64)}`,
+                  rotatedAt: '2026-11-26T12:06:00.000Z',
+                },
+                currentDevice: {
+                  ...deviceDetailExample,
+                  status: 'ACTIVE',
+                  operational: true,
+                  linkedAt: '2026-11-26T12:02:00.000Z',
+                  credential: {
+                    credentialId: '507f1f77bcf86cd799439021',
+                    keyId: 'dk_BBBBBBBBBBBBBBBBBBBBBB',
+                    algorithm: 'Ed25519',
+                    fingerprint: `sha256:${'b'.repeat(64)}`,
+                    status: 'ACTIVE',
+                    usable: true,
+                    activatedAt: '2026-11-26T12:06:00.000Z',
+                    expiresAt: null,
+                    revokedAt: null,
+                  },
+                },
+                message: 'Device credential rotated',
+                requestId: 'request-1',
+              },
+            },
+          },
+        },
+      },
+      async (request, reply) => {
+        const idempotencyKey = idempotencyKeyInputSchema.safeParse(
+          request.headers['idempotency-key'],
+        );
+        if (!idempotencyKey.success)
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Missing or invalid Idempotency-Key header',
+          });
+        const params = vehicleDeviceParamsInputSchema.safeParse(request.params);
+        const body = deviceCredentialRotateBodySchema.safeParse(request.body);
+        if (!params.success || !body.success || !zodEmptyQuery(request.query))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid credential rotation request',
+          });
+        return proxyVehicle(
+          request,
+          reply,
+          'POST',
+          `/vehicles/${params.data.vehicleId}/devices/${params.data.deviceId}/credentials/rotate`,
+          body.data,
+        );
+      },
+    );
+
+    app.post<VehicleDeviceRoute>(
+      '/api/vehicles/:vehicleId/devices/:deviceId/compromise',
+      {
+        schema: {
+          tags: ['Devices'],
+          summary:
+            'Mark a device as COMPROMISED and revoke all ACTIVE credentials (OWNER only, Idempotency-Key required)',
+          description:
+            'Canonical OWNER of an ACTIVE vehicle exclusively. Transitions PENDING or ACTIVE ' +
+            'to COMPROMISED, freezes metadata, invalidates pending challenges, revokes all ' +
+            'persisted ACTIVE credentials (even if expired) with SECURITY_COMPROMISE, and ' +
+            'preserves compromise audit across subsequent COMPROMISED -> REVOKED.',
+          security: [{ bearerAuth: [] }],
+          headers: requiredIdempotencyKeyHeadersJsonSchema,
+          params: jsonSchema(vehicleDeviceParamsInputSchema),
+          response: {
+            ...vehicleCommonErrors,
+            403: deviceAuthorityErrorResponse,
+            404: vehicleNotFoundErrorResponse,
+            409: deviceConflictErrorResponse,
+            200: {
+              ...jsonSchema(vehicleDeviceCompromiseResponseSchema),
+              example: {
+                deviceId: deviceDetailExample.deviceId,
+                replayed: false,
+                receipt: {
+                  operation: 'DEVICE_COMPROMISE',
+                  deviceId: deviceDetailExample.deviceId,
+                  vehicleId: vehicleResponseExample.id,
+                  compromisedAt: '2026-11-26T12:09:00.000Z',
+                  credentialRevocationId: '507f1f77bcf86cd799439023',
+                  revokedCredentialId: deviceDetailExample.credential.credentialId,
+                  created: true,
+                },
+                currentDevice: {
+                  ...deviceDetailExample,
+                  status: 'COMPROMISED',
+                  operational: false,
+                  compromisedAt: '2026-11-26T12:09:00.000Z',
+                  credential: {
+                    ...deviceDetailExample.credential,
+                    status: 'REVOKED',
+                    usable: false,
+                    revokedAt: '2026-11-26T12:09:00.000Z',
+                  },
+                },
+                message: 'Device marked as compromised',
+                requestId: 'request-1',
+              },
+            },
+          },
+        },
+      },
+      async (request, reply) => {
+        const idempotencyKey = idempotencyKeyInputSchema.safeParse(
+          request.headers['idempotency-key'],
+        );
+        if (!idempotencyKey.success)
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Missing or invalid Idempotency-Key header',
+          });
+        const params = vehicleDeviceParamsInputSchema.safeParse(request.params);
+        const body = deviceCompromiseBodySchema.safeParse(request.body);
+        if (!params.success || !body.success || !zodEmptyQuery(request.query))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid device compromise request',
+          });
+        return proxyVehicle(
+          request,
+          reply,
+          'POST',
+          `/vehicles/${params.data.vehicleId}/devices/${params.data.deviceId}/compromise`,
+          body.data ?? {},
+        );
+      },
+    );
+
+    app.get<VehicleDeviceRoute>(
+      '/api/vehicles/:vehicleId/devices/:deviceId/revocations',
+      {
+        schema: {
+          tags: ['Devices'],
+          summary:
+            'List device revocation history via keyset pagination (OWNER only, verified email required)',
+          description:
+            'Canonical OWNER of an ACTIVE vehicle exclusively. Keyset pagination ordered by ' +
+            '(revokedAt DESC, _id DESC) with AES-256-GCM cursor bound to actor, vehicle and ' +
+            'device; strips internal actor identifiers.',
+          security: [{ bearerAuth: [] }],
+          params: jsonSchema(vehicleDeviceParamsInputSchema),
+          querystring: jsonSchema(vehicleDeviceRevocationListQueryInputSchema),
+          response: {
+            ...vehicleCommonErrors,
+            403: deviceAuthorityErrorResponse,
+            404: vehicleNotFoundErrorResponse,
+            200: {
+              ...jsonSchema(vehicleDeviceRevocationListResponseSchema),
+              example: {
+                revocations: [
+                  {
+                    revocationId: '507f1f77bcf86cd799439022',
+                    targetType: 'CREDENTIAL',
+                    deviceId: deviceDetailExample.deviceId,
+                    vehicleId: vehicleResponseExample.id,
+                    credentialId: deviceDetailExample.credential.credentialId,
+                    fingerprint: deviceDetailExample.credential.fingerprint,
+                    reason: 'CREDENTIAL_ROTATED',
+                    actorType: 'USER',
+                    revokedAt: '2026-11-26T12:06:00.000Z',
+                    createdAt: '2026-11-26T12:06:00.000Z',
+                  },
+                ],
+                page: { nextCursor: null },
+                requestId: 'request-1',
+              },
+            },
+          },
+        },
+      },
+      async (request, reply) => {
+        const params = vehicleDeviceParamsInputSchema.safeParse(request.params);
+        const query = vehicleDeviceRevocationListQueryInputSchema.safeParse(request.query);
+        if (!params.success || !query.success)
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid revocation history query',
+          });
+        return proxyVehicle(
+          request,
+          reply,
+          'GET',
+          `/vehicles/${params.data.vehicleId}/devices/${params.data.deviceId}/revocations?${actorListQuery(request, query.data)}`,
         );
       },
     );

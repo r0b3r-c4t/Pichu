@@ -1,7 +1,9 @@
 import mongoose from 'mongoose';
 import { DeviceCredentialModel } from '../models/device-credential.model.js';
+import { DeviceIdempotencyRecordModel } from '../models/device-idempotency.model.js';
 import { DeviceLinkChallengeModel } from '../models/device-link-challenge.model.js';
 import { DeviceRevocationModel } from '../models/device-revocation.model.js';
+import { DeviceRotationChallengeModel } from '../models/device-rotation-challenge.model.js';
 import { DeviceModel } from '../models/device.model.js';
 
 export type MongoDb = NonNullable<typeof mongoose.connection.db>;
@@ -11,6 +13,8 @@ export const DEVICE_DOMAIN_MODELS = [
   DeviceCredentialModel,
   DeviceRevocationModel,
   DeviceLinkChallengeModel,
+  DeviceRotationChallengeModel,
+  DeviceIdempotencyRecordModel,
 ] as const;
 
 export const DEVICE_MIGRATION_COLLECTION = 'device_migrations';
@@ -41,6 +45,7 @@ interface ExpectedIndex {
   key: Record<string, number>;
   unique?: boolean;
   partialFilterExpression?: Record<string, unknown>;
+  expireAfterSeconds?: number;
 }
 
 const CRITICAL_INDEXES: ReadonlyArray<{ collection: string; indexes: readonly ExpectedIndex[] }> = [
@@ -63,6 +68,12 @@ const CRITICAL_INDEXES: ReadonlyArray<{ collection: string; indexes: readonly Ex
         unique: true,
         partialFilterExpression: { status: 'ACTIVE' },
       },
+      {
+        name: 'device_credential_revocation_id_unique',
+        key: { revocationId: 1 },
+        unique: true,
+        partialFilterExpression: { revocationId: { $type: 'objectId' } },
+      },
       { name: 'device_credential_device_status_idx', key: { deviceId: 1, status: 1 } },
     ],
   },
@@ -82,12 +93,35 @@ const CRITICAL_INDEXES: ReadonlyArray<{ collection: string; indexes: readonly Ex
         partialFilterExpression: { targetType: 'CREDENTIAL' },
       },
       { name: 'device_revocation_device_history_idx', key: { deviceId: 1, revokedAt: -1 } },
+      {
+        name: 'device_revocation_device_history_cursor_idx',
+        key: { deviceId: 1, revokedAt: -1, _id: -1 },
+      },
       { name: 'device_revocation_vehicle_history_idx', key: { vehicleId: 1, revokedAt: -1 } },
     ],
   },
   {
     collection: DeviceLinkChallengeModel.collection.name,
     indexes: [{ name: 'challengeHash_1', key: { challengeHash: 1 }, unique: true }],
+  },
+  {
+    collection: DeviceRotationChallengeModel.collection.name,
+    indexes: [
+      { name: 'rotation_challenge_hash_unique', key: { challengeHash: 1 }, unique: true },
+      { name: 'rotation_challenge_device_idx', key: { deviceId: 1 } },
+      { name: 'rotation_challenge_expires_ttl', key: { expiresAt: 1 }, expireAfterSeconds: 0 },
+    ],
+  },
+  {
+    collection: DeviceIdempotencyRecordModel.collection.name,
+    indexes: [
+      {
+        name: 'device_idempotency_key_unique',
+        key: { environment: 1, sender: 1, actorUserId: 1, idempotencyKey: 1 },
+        unique: true,
+      },
+      { name: 'device_idempotency_expires_ttl', key: { expiresAt: 1 }, expireAfterSeconds: 0 },
+    ],
   },
 ];
 
@@ -123,7 +157,7 @@ function matchesExactly(index: RawIndexInfo, expected: ExpectedIndex): boolean {
       ? sameDocumentShape(index.partialFilterExpression, expected.partialFilterExpression)
       : !index.partialFilterExpression) &&
     !index.sparse &&
-    index.expireAfterSeconds === undefined &&
+    index.expireAfterSeconds === expected.expireAfterSeconds &&
     (!index.collation || index.collation.locale === 'simple')
   );
 }

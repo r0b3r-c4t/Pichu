@@ -12,7 +12,13 @@ import {
   parseDevicePublicKey,
   type CanonicalDevicePublicKey,
 } from '../security/device-public-key.js';
-import { DeviceServiceError, duplicateKeyIndexName, isDuplicateKeyError } from './device-errors.js';
+import {
+  DeviceServiceError,
+  duplicateKeyIndexName,
+  isDuplicateKeyError,
+  resolveAttemptNow,
+  type DeviceClockOptions,
+} from './device-errors.js';
 import { loadInternalDeviceInSession } from './device-query.service.js';
 
 const KEY_ID_INDEX = 'device_credential_key_id_unique';
@@ -49,7 +55,7 @@ export function generateDeviceKeyId(): string {
  */
 export async function registerDevice(
   input: DeviceRegistrationInput,
-  options: { now?: Date; generateKeyId?: () => string } = {},
+  options: DeviceClockOptions & { generateKeyId?: () => string } = {},
 ): Promise<DeviceRegistrationResult> {
   let key: CanonicalDevicePublicKey;
   try {
@@ -62,7 +68,6 @@ export async function registerDevice(
       ? emptyDeviceMetadata()
       : { ...emptyDeviceMetadata(), ...deviceMetadataInputSchema.parse(input.metadata) };
 
-  const now = options.now ?? new Date();
   const generateKeyId = options.generateKeyId ?? generateDeviceKeyId;
   const vehicleId = new Types.ObjectId(input.vehicleId);
   const requestedByUserId = new Types.ObjectId(input.requestedByUserId);
@@ -73,6 +78,7 @@ export async function registerDevice(
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await runInDeviceTransaction(async (session) => {
+        const now = resolveAttemptNow(options);
         const deviceId = new Types.ObjectId();
         const credentialId = new Types.ObjectId();
         const keyId = generateKeyId();

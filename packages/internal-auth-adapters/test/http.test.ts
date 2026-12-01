@@ -12,15 +12,23 @@ test('real HTTP: raw Unicode JSON, immutable service principal and public parser
   const f = await httpFixture(store);
   t.after(() => f.app.close());
   const body = Buffer.from('{ "name": "車é", "userId":"untrusted" }');
-  const response = await wire(f.port, signedHeaders(body), body);
+  const response = await wire(
+    f.port,
+    signedHeaders(body, 'POST', '/probe', { 'idempotency-key': 'idem-key_01' }),
+    body,
+  );
   assert.equal(response.status, 200);
   const parsed = JSON.parse(response.body);
   assert.equal(parsed.body.name, '車é');
   assert.equal(parsed.frozen, true);
   assert.equal(parsed.principal.sender, 'api-gateway');
+  assert.equal(parsed.principal.idempotencyKey, 'idem-key_01');
   assert.equal(parsed.principal.userId, undefined);
   assert.equal(store.inputs.length, 1);
   assert.equal(f.business(), 1);
+  const withoutIdem = await wire(f.port, signedHeaders(body), body);
+  assert.equal(withoutIdem.status, 200);
+  assert.equal(JSON.parse(withoutIdem.body).principal.idempotencyKey, undefined);
   const publicResponse = await wire(f.port, ['Content-Type', 'application/json'], body, {
     target: '/public',
   });
@@ -67,6 +75,7 @@ for (const tampering of [
   'key',
   'version',
   'duplicate',
+  'idempotency',
 ] as const) {
   test(`real HTTP: rejects ${tampering} before reservation/business`, async (t) => {
     const store = new RecordingStore();
@@ -75,6 +84,7 @@ for (const tampering of [
     let body = Buffer.from('{"a":1}');
     const headers = signedHeaders(body, 'POST', '/probe?a=1&b=2', {
       authorization: 'Bearer e30.e30.c2ln',
+      'idempotency-key': 'idem-original',
     });
     let target = '/probe?a=1&b=2';
     const change = (name: string, value: string) => {
@@ -88,6 +98,7 @@ for (const tampering of [
     if (tampering === 'key') change('x-service-key-id', 'other');
     if (tampering === 'version') change('x-internal-auth-version', '1');
     if (tampering === 'duplicate') headers.push('X-Nonce', headers[headers.indexOf('x-nonce') + 1]);
+    if (tampering === 'idempotency') change('idempotency-key', 'idem-tampered');
     const response = await wire(f.port, headers, body, { target });
     assert.equal(response.status, tampering === 'duplicate' ? 400 : 401);
     assert.equal(f.business(), 0);

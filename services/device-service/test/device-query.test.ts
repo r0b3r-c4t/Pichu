@@ -298,4 +298,137 @@ test('inconsistent persistence documents fail closed with INCONSISTENT_DEVICE_ST
       label,
     );
   }
+
+  // COMPROMISED device projection and COMPROMISED -> REVOKED audit preservation
+  const compAt = new Date('2026-11-15T00:00:00.000Z');
+  const compActor = new Types.ObjectId('674600000000000000000030');
+  const revokedCred = baseCredential(dev._id, {
+    status: 'REVOKED',
+    revokedAt: compAt,
+    revocationId: new Types.ObjectId('674600000000000000000088'),
+  });
+  const compRecord = assembleInternalDeviceRecord(
+    baseDevice({
+      status: 'COMPROMISED',
+      compromisedAt: compAt,
+      compromisedByUserId: compActor,
+    }),
+    [revokedCred],
+    null,
+    now,
+  );
+  assert.equal(compRecord.status, 'COMPROMISED');
+  assert.equal(compRecord.operational, false);
+  assert.equal(compRecord.compromisedAt, compAt.toISOString());
+  assert.equal(compRecord.compromisedByUserId, String(compActor));
+
+  const termRevId = new Types.ObjectId('674600000000000000000089');
+  const termRevAt = new Date('2026-11-16T00:00:00.000Z');
+  const termRecord = assembleInternalDeviceRecord(
+    baseDevice({
+      status: 'REVOKED',
+      compromisedAt: compAt,
+      compromisedByUserId: compActor,
+      revokedAt: termRevAt,
+      revocationId: termRevId,
+    }),
+    [revokedCred],
+    {
+      _id: termRevId,
+      targetType: 'DEVICE',
+      deviceId: dev._id,
+      credentialId: null,
+      fingerprint: null,
+      vehicleId: dev.vehicleId,
+      reason: 'SECURITY_COMPROMISE',
+      actor: { type: 'USER', userId: compActor, service: 'vehicle-service' },
+      requestId: 'req-after-comp',
+      revokedAt: termRevAt,
+      createdAt: termRevAt,
+    },
+    now,
+  );
+  assert.equal(termRecord.status, 'REVOKED');
+  assert.equal(
+    termRecord.compromisedAt,
+    compAt.toISOString(),
+    'compromisedAt preserved on REVOKED',
+  );
+  assert.equal(termRecord.compromisedByUserId, String(compActor));
+
+  // Shared revocationId across two credentials MUST fail closed
+  const sharedRevId = new Types.ObjectId('674600000000000000000095');
+  assert.throws(
+    () =>
+      assembleInternalDeviceRecord(
+        compRecord
+          ? baseDevice({
+              status: 'COMPROMISED',
+              compromisedAt: compAt,
+              compromisedByUserId: compActor,
+            })
+          : dev,
+        [
+          baseCredential(dev._id, {
+            _id: new Types.ObjectId('674600000000000000000061'),
+            keyId: `dk_${'5'.repeat(22)}`,
+            fingerprint: fingerprintA,
+            status: 'REVOKED',
+            revokedAt: compAt,
+            revocationId: sharedRevId,
+          }),
+          baseCredential(dev._id, {
+            _id: new Types.ObjectId('674600000000000000000062'),
+            keyId: `dk_${'6'.repeat(22)}`,
+            fingerprint: fingerprintB,
+            status: 'REVOKED',
+            revokedAt: compAt,
+            revocationId: sharedRevId,
+          }),
+        ],
+        null,
+        now,
+      ),
+    (err: unknown) => err instanceof DeviceServiceError && err.code === 'INCONSISTENT_DEVICE_STATE',
+  );
+
+  // Missing, cross-device, or cross-credential revocationId references MUST fail closed
+  const credTargetId = new Types.ObjectId('674600000000000000000071');
+  const wrongCredId = new Types.ObjectId('674600000000000000000072');
+  const revEventId = new Types.ObjectId('674600000000000000000073');
+  const revokedCredDoc = baseCredential(dev._id, {
+    _id: credTargetId,
+    keyId: `dk_${'7'.repeat(22)}`,
+    fingerprint: fingerprintC,
+    status: 'REVOKED',
+    revokedAt: compAt,
+    revocationId: revEventId,
+  });
+
+  // 1) Missing revocation record in allDeviceRevocations
+  assert.throws(
+    () => assembleInternalDeviceRecord(dev, [revokedCredDoc], null, now, []),
+    (err: unknown) => err instanceof DeviceServiceError && err.code === 'INCONSISTENT_DEVICE_STATE',
+  );
+
+  // 2) Revocation record points to a DIFFERENT credentialId
+  assert.throws(
+    () =>
+      assembleInternalDeviceRecord(dev, [revokedCredDoc], null, now, [
+        {
+          _id: revEventId,
+          targetType: 'CREDENTIAL',
+          deviceId: dev._id,
+          credentialId: wrongCredId,
+          fingerprint: fingerprintC,
+          vehicleId: dev.vehicleId,
+          reason: 'LOST',
+          actor: { type: 'USER', userId: compActor, service: 'vehicle-service' },
+          requestId: 'req-mismatch',
+          revokedAt: compAt,
+          createdAt: compAt,
+        },
+      ]),
+    (err: unknown) => err instanceof DeviceServiceError && err.code === 'INCONSISTENT_DEVICE_STATE',
+  );
 });

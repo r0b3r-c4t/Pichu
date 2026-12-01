@@ -1,7 +1,7 @@
 import mongoose, { type HydratedDocument, type Model, Schema, Types, model } from 'mongoose';
 import { DEVICE_METADATA_LIMITS, type DeviceMetadata } from '@pichu/contracts';
 
-export const DEVICE_STATUSES = ['PENDING', 'ACTIVE', 'REVOKED'] as const;
+export const DEVICE_STATUSES = ['PENDING', 'ACTIVE', 'COMPROMISED', 'REVOKED'] as const;
 export type DeviceStatus = (typeof DEVICE_STATUSES)[number];
 
 export function emptyDeviceMetadata(): DeviceMetadata {
@@ -16,8 +16,10 @@ export function emptyDeviceMetadata(): DeviceMetadata {
 }
 
 /**
- * Device identity and link state. ACTIVE describes the link only: a device is operational solely
- * while it also holds an ACTIVE, unexpired DeviceCredential. REVOKED is terminal.
+ * Device identity and lifecycle state. ACTIVE describes the link only: a device is operational
+ * solely while it is ACTIVE and holds an ACTIVE, unexpired DeviceCredential. COMPROMISED freezes
+ * metadata, revokes all persisted ACTIVE credentials, invalidates pending challenges, and allows
+ * only a subsequent transition to REVOKED. REVOKED is terminal.
  *
  * Legacy documents created before TKT-014 may still carry `publicKey`/`algorithm`. Those paths are
  * intentionally absent from this schema so they can never be read for authorization; they are
@@ -38,6 +40,9 @@ export interface Device {
   linkedByUserId: Types.ObjectId | null;
   linkedAt: Date | null;
   status: DeviceStatus;
+  /** Immutable incident audit set when entering COMPROMISED; preserved on subsequent REVOKED. */
+  compromisedAt: Date | null;
+  compromisedByUserId: Types.ObjectId | null;
   revokedAt: Date | null;
   revocationId: Types.ObjectId | null;
   lastSeenAt: Date | null;
@@ -85,6 +90,8 @@ const deviceSchema = new Schema<Device>(
     linkedByUserId: { type: Schema.Types.ObjectId, default: null },
     linkedAt: { type: Date, default: null },
     status: { type: String, enum: DEVICE_STATUSES, required: true, default: 'PENDING' },
+    compromisedAt: { type: Date, default: null },
+    compromisedByUserId: { type: Schema.Types.ObjectId, default: null },
     revokedAt: { type: Date, default: null },
     revocationId: { type: Schema.Types.ObjectId, default: null },
     lastSeenAt: { type: Date, default: null },
@@ -93,11 +100,17 @@ const deviceSchema = new Schema<Device>(
   { timestamps: true },
 );
 
-const LIFECYCLE_PATHS = ['status', 'revokedAt', 'revocationId'] as const;
+const LIFECYCLE_PATHS = [
+  'status',
+  'compromisedAt',
+  'compromisedByUserId',
+  'revokedAt',
+  'revocationId',
+] as const;
 
 /**
- * Identity, enrollment context, link audit and lifecycle paths. Through Mongoose they change only
- * in the two atomic transitions below; every other write touching them is rejected.
+ * Identity, enrollment context, link audit, compromise audit and lifecycle paths. Through Mongoose
+ * they change only in the three atomic transitions below; every other write touching them is rejected.
  */
 const PROTECTED_DEVICE_PATHS = [
   '_id',
@@ -108,13 +121,16 @@ const PROTECTED_DEVICE_PATHS = [
   'linkedByUserId',
   'linkedAt',
   'status',
+  'compromisedAt',
+  'compromisedByUserId',
   'revokedAt',
   'revocationId',
 ] as const;
 const LINK_TRANSITION_PATHS = ['status', 'linkedByUserId', 'linkedAt'] as const;
+const COMPROMISE_TRANSITION_PATHS = ['status', 'compromisedAt', 'compromisedByUserId'] as const;
 const REVOCATION_TRANSITION_PATHS = ['status', 'revokedAt', 'revocationId'] as const;
 
-class DeviceWriteProtectionError extends Error {
+export class DeviceWriteProtectionError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'DeviceWriteProtectionError';
@@ -178,7 +194,7 @@ function exactTransitionSet(
     : null;
 }
 
-type DeviceUpdateKind = 'NEUTRAL' | 'METADATA' | 'LINK' | 'REVOCATION';
+type DeviceUpdateKind = 'NEUTRAL' | 'METADATA' | 'LINK' | 'COMPROMISE' | 'REVOCATION';
 
 function classifyDeviceUpdate(update: unknown): DeviceUpdateKind {
   if (Array.isArray(update)) {
@@ -198,6 +214,15 @@ function classifyDeviceUpdate(update: unknown): DeviceUpdateKind {
   ) {
     return 'LINK';
   }
+  const compromise = exactTransitionSet(update, COMPROMISE_TRANSITION_PATHS);
+  if (
+    compromise?.status === 'COMPROMISED' &&
+    isValidDate(compromise.compromisedAt) &&
+    (compromise.compromisedByUserId === null ||
+      mongoose.isObjectIdOrHexString(compromise.compromisedByUserId))
+  ) {
+    return 'COMPROMISE';
+  }
   const revocation = exactTransitionSet(update, REVOCATION_TRANSITION_PATHS);
   if (
     revocation?.status === 'REVOKED' &&
@@ -207,7 +232,7 @@ function classifyDeviceUpdate(update: unknown): DeviceUpdateKind {
     return 'REVOCATION';
   }
   throw new DeviceWriteProtectionError(
-    'Device identity, link and lifecycle fields change only through atomic link or revocation',
+    'Device identity, link and lifecycle fields change only through atomic link, compromise or revocation',
   );
 }
 
@@ -235,16 +260,20 @@ deviceSchema.post('save', function rememberSavedStatus() {
  * Application-level write guard. Protected paths change only through:
  *
  * - Link: `$set` of exactly `status: 'ACTIVE'`, `linkedByUserId` and `linkedAt`, applied to one
- *   document that is still PENDING, bound to a vehicle, carries no link or revocation audit, and
- *   whose original requester (with enrollment membership) is the linking actor.
+ *   PENDING document bound to a vehicle without link, compromise or revocation audit, whose
+ *   original requester (with enrollment membership) is the linking actor.
+ * - Compromise: `$set` of exactly `status: 'COMPROMISED'`, `compromisedAt` and
+ *   `compromisedByUserId`, applied to one PENDING or ACTIVE document bound to a vehicle without
+ *   prior compromise or revocation audit. Link audit is preserved untouched.
  * - Revocation: `$set` of exactly `status: 'REVOKED'`, `revokedAt` and `revocationId`, applied to
- *   one PENDING or ACTIVE document without revocation audit. Link audit is left untouched.
+ *   one PENDING, ACTIVE or COMPROMISED document without prior revocation audit. Link and
+ *   compromise audit are preserved untouched.
  *
  * Preconditions are appended to the same filter, so they are evaluated atomically against the
  * persisted document rather than against a previously read copy. Metadata updates never match a
- * REVOKED device. Pipelines, upserts, `overwriteImmutable`, replacements, `bulkWrite` and
- * `insertMany` are rejected outright. None of this protects against the raw MongoDB driver,
- * database administrators, or calls that opt out of middleware (`middleware: false`).
+ * COMPROMISED or REVOKED device. Pipelines, upserts, `overwriteImmutable`, replacements,
+ * `bulkWrite` and `insertMany` are rejected outright. None of this protects against the raw
+ * MongoDB driver, database administrators, or calls that explicitly bypass Mongoose hooks.
  */
 interface GuardedDeviceUpdateQuery {
   getOptions(): { upsert?: unknown };
@@ -264,7 +293,7 @@ function guardDeviceUpdate(query: GuardedDeviceUpdateQuery, singleDocument: bool
   const kind = classifyDeviceUpdate(query.getUpdate());
   if (kind === 'NEUTRAL') return;
   if (kind === 'METADATA') {
-    query.and([{ status: { $ne: 'REVOKED' } }]);
+    query.and([{ status: { $nin: ['COMPROMISED', 'REVOKED'] } }]);
     return;
   }
   if (!singleDocument) {
@@ -280,13 +309,34 @@ function guardDeviceUpdate(query: GuardedDeviceUpdateQuery, singleDocument: bool
         requestedByMembershipId: { $ne: null },
         linkedByUserId: null,
         linkedAt: null,
+        compromisedAt: null,
+        compromisedByUserId: null,
         revokedAt: null,
         revocationId: null,
       },
     ]);
     return;
   }
-  query.and([{ status: { $in: ['PENDING', 'ACTIVE'] }, revokedAt: null, revocationId: null }]);
+  if (kind === 'COMPROMISE') {
+    query.and([
+      {
+        status: { $in: ['PENDING', 'ACTIVE'] },
+        vehicleId: { $ne: null },
+        compromisedAt: null,
+        compromisedByUserId: null,
+        revokedAt: null,
+        revocationId: null,
+      },
+    ]);
+    return;
+  }
+  query.and([
+    {
+      status: { $in: ['PENDING', 'ACTIVE', 'COMPROMISED'] },
+      revokedAt: null,
+      revocationId: null,
+    },
+  ]);
 }
 
 deviceSchema.pre(['updateOne', 'findOneAndUpdate'], function guardSingleDeviceUpdate() {
@@ -312,7 +362,7 @@ function rejectDeviceDeletion(): never {
  * Deleting a Device would erase its revocation history and free its globally unique identifier,
  * so every Mongoose deletion path is rejected (`findByIdAndDelete` runs as `findOneAndDelete`).
  * Like the rest of this guard, it does not cover the raw driver, database administrators, or
- * calls that opt out of middleware.
+ * calls that explicitly bypass Mongoose hooks.
  */
 deviceSchema.pre(
   ['deleteOne', 'deleteMany', 'findOneAndDelete'],
@@ -324,7 +374,7 @@ deviceSchema.pre('deleteOne', { document: true, query: false }, rejectDeviceDele
 /**
  * Document saves may create PENDING registrations and change unprotected paths only. Metadata
  * changes are conditioned on the persisted status through `$where`, so a document loaded before
- * a concurrent revocation fails with `DocumentNotFoundError` instead of writing.
+ * a concurrent compromise or revocation fails with `DocumentNotFoundError` instead of writing.
  */
 deviceSchema.pre('save', function guardDeviceSave() {
   if (this.isNew) {
@@ -334,6 +384,8 @@ deviceSchema.pre('save', function guardDeviceSave() {
       !this.requestedByUserId ||
       this.linkedByUserId !== null ||
       this.linkedAt !== null ||
+      this.compromisedAt !== null ||
+      this.compromisedByUserId !== null ||
       this.revokedAt !== null ||
       this.revocationId !== null
     ) {
@@ -349,13 +401,16 @@ deviceSchema.pre('save', function guardDeviceSave() {
   if (this.$locals.persistedStatus === 'REVOKED' && (protectedModified || metadataModified)) {
     throw new DeviceWriteProtectionError('REVOKED devices are terminal');
   }
+  if (this.$locals.persistedStatus === 'COMPROMISED' && metadataModified) {
+    throw new DeviceWriteProtectionError('COMPROMISED devices freeze metadata');
+  }
   if (protectedModified) {
     throw new DeviceWriteProtectionError(
-      'Device identity, link and lifecycle fields change only through atomic link or revocation',
+      'Device identity, link and lifecycle fields change only through atomic link, compromise or revocation',
     );
   }
   if (metadataModified) {
-    this.$where = { ...this.$where, status: { $ne: 'REVOKED' } };
+    this.$where = { ...this.$where, status: { $nin: ['COMPROMISED', 'REVOKED'] } };
   }
 });
 
@@ -367,6 +422,13 @@ deviceSchema.pre('validate', function validateDeviceInvariants() {
   ) {
     this.invalidate('status', 'REVOKED devices are terminal');
   }
+  if (
+    !this.isNew &&
+    this.$locals.persistedStatus === 'COMPROMISED' &&
+    this.isModified('metadata')
+  ) {
+    this.invalidate('metadata', 'COMPROMISED devices freeze metadata');
+  }
   if (this.isNew && (this.status !== 'PENDING' || !this.vehicleId || !this.requestedByUserId)) {
     this.invalidate('status', 'New devices must be PENDING with vehicleId and requestedByUserId');
   }
@@ -375,6 +437,18 @@ deviceSchema.pre('validate', function validateDeviceInvariants() {
   }
   if (this.status === 'ACTIVE' && !this.vehicleId) {
     this.invalidate('vehicleId', 'ACTIVE devices require vehicleId');
+  }
+  if (this.status === 'COMPROMISED' && (!this.vehicleId || !this.compromisedAt)) {
+    this.invalidate('status', 'COMPROMISED devices require vehicleId and compromisedAt');
+  }
+  if (
+    (this.status === 'PENDING' || this.status === 'ACTIVE') &&
+    (this.compromisedAt !== null || this.compromisedByUserId !== null)
+  ) {
+    this.invalidate('status', 'PENDING and ACTIVE devices cannot carry compromise audit fields');
+  }
+  if (this.compromisedByUserId !== null && !this.compromisedAt) {
+    this.invalidate('compromisedByUserId', 'compromisedByUserId requires compromisedAt');
   }
   if (this.status === 'REVOKED' && (!this.revokedAt || !this.revocationId)) {
     this.invalidate('status', 'REVOKED devices require revokedAt and revocationId');

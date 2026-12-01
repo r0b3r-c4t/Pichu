@@ -2,11 +2,17 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import mongoose, { Types } from 'mongoose';
 import { z } from 'zod';
 import type {
+  DeviceAdministrativeRevocationReason,
+  DeviceCompromiseReceipt,
+  DeviceCredentialRevocationReason,
+  DeviceCredentialRevocationReceipt,
+  DeviceCredentialRotationChallenge,
+  DeviceCredentialRotationReceipt,
   DeviceDetail,
   DeviceLinkChallenge,
   DeviceMetadataInput,
   DeviceMetadataUpdateRequest,
-  DeviceRevocationReason,
+  DeviceRevocationHistoryItem,
   DeviceStatus,
 } from '@pichu/contracts';
 import { AccessGrantModel } from '../models/access-grant.model.js';
@@ -276,17 +282,28 @@ function mapDomainErrorForMutation(error: DeviceUpstreamDomainError): VehicleSer
     case 'ACTOR_MISMATCH':
     case 'UNTRUSTED_REVOCATION_ACTOR':
       return new VehicleServiceError('FORBIDDEN', 'Insufficient permissions for this device');
+    case 'IDEMPOTENCY_KEY_CONFLICT':
+      return new VehicleServiceError(
+        'IDEMPOTENCY_KEY_CONFLICT',
+        'Idempotency-Key was already used with a different request context or payload',
+      );
     case 'DEVICE_ALREADY_REGISTERED':
+    case 'CREDENTIAL_ALREADY_REGISTERED':
       return new VehicleServiceError(
         'CONFLICT',
         'Device identifier or public key is already registered',
       );
     case 'DEVICE_REVOKED':
       return new VehicleServiceError('CONFLICT', 'Revoked devices cannot be modified');
+    case 'DEVICE_COMPROMISED':
+      return new VehicleServiceError(
+        'CONFLICT',
+        'Compromised devices cannot perform normal metadata or rotation operations',
+      );
     case 'INVALID_CHALLENGE':
       return new VehicleServiceError(
         'CONFLICT',
-        'Enrollment challenge is invalid, expired, or already used',
+        'Cryptographic challenge is invalid, expired, or already used',
       );
     case 'CREDENTIAL_UNAVAILABLE':
       return new VehicleServiceError('CONFLICT', 'Device credential is not usable');
@@ -301,6 +318,7 @@ function mapDomainErrorForMutation(error: DeviceUpstreamDomainError): VehicleSer
         'REGISTRATION_CANCELLED applies only to PENDING devices',
       );
     case 'DEVICE_NOT_LINKABLE':
+    case 'DEVICE_NOT_ROTATABLE':
     case 'INCONSISTENT_DEVICE_STATE':
       return new VehicleServiceError('CONFLICT', 'Device cannot complete the requested transition');
   }
@@ -563,7 +581,7 @@ export async function listVehicleDevices(
 
   // Fast-path when status filter cannot possibly match any device visible to this actor
   if (!isOwnerOrManage) {
-    if (query.status === 'REVOKED') {
+    if (query.status === 'REVOKED' || query.status === 'COMPROMISED') {
       return { devices: [], nextCursor: null };
     }
     if (query.status === 'PENDING' && !hasLinkAuthority) {
@@ -761,6 +779,9 @@ export async function updateVehicleDeviceMetadata(
   if (currentSnapshot.record.status === 'REVOKED') {
     throw new VehicleServiceError('CONFLICT', 'Revoked devices cannot be modified');
   }
+  if (currentSnapshot.record.status === 'COMPROMISED') {
+    throw new VehicleServiceError('CONFLICT', 'Compromised devices cannot be modified');
+  }
 
   try {
     const updated = await ctx.deviceClient.updateDeviceMetadata({
@@ -898,7 +919,7 @@ export async function issueVehicleDeviceChallenge(
   ctx: VehicleDeviceOperationContext,
 ): Promise<DeviceLinkChallenge> {
   const audit = ctx.audit ?? defaultAuditLogger;
-  const { membershipId } = await authorizeEnrollmentStep(
+  const { membershipId, snapshot } = await authorizeEnrollmentStep(
     'device.challenge_issue',
     vehicleId,
     deviceId,
@@ -912,6 +933,7 @@ export async function issueVehicleDeviceChallenge(
       vehicleId: String(vehicleId),
       userId: String(actorUserId),
       membershipId: String(membershipId),
+      expectedCredentialId: snapshot.record.credential.credentialId,
     });
     audit({
       action: 'device.challenge_issue',
@@ -975,7 +997,7 @@ export async function revokeVehicleDevice(
   vehicleId: Types.ObjectId,
   deviceId: Types.ObjectId,
   actorUserId: Types.ObjectId,
-  reason: DeviceRevocationReason,
+  reason: DeviceAdministrativeRevocationReason,
   ctx: VehicleDeviceOperationContext,
 ): Promise<DeviceDetail> {
   const audit = ctx.audit ?? defaultAuditLogger;
@@ -1064,7 +1086,10 @@ export async function revokeVehicleDevice(
       }
       throw new VehicleServiceError('NOT_FOUND', 'Device not found');
     }
-  } else if (snapshot.record.status === 'ACTIVE' && reason === 'REGISTRATION_CANCELLED') {
+  } else if (
+    (snapshot.record.status === 'ACTIVE' || snapshot.record.status === 'COMPROMISED') &&
+    reason === 'REGISTRATION_CANCELLED'
+  ) {
     throw new VehicleServiceError(
       'CONFLICT',
       'REGISTRATION_CANCELLED applies only to PENDING devices',
@@ -1087,6 +1112,458 @@ export async function revokeVehicleDevice(
       reason,
     });
     return revoked.publicDetail;
+  } catch (error) {
+    if (error instanceof DeviceUpstreamDomainError) {
+      throw mapDomainErrorForMutation(error);
+    }
+    throw error;
+  }
+}
+
+interface RevocationCursorScope {
+  actorUserId: Types.ObjectId;
+  vehicleId: Types.ObjectId;
+  deviceId: Types.ObjectId;
+}
+
+interface RevocationCursorPosition {
+  revokedAtIso: string;
+  id: string;
+}
+
+function revocationCursorAad(scope: RevocationCursorScope): Buffer {
+  return Buffer.from(
+    `pichu:collection-cursor:v${DEVICE_CURSOR_VERSION}:device-revocations:${String(scope.actorUserId)}:${String(scope.vehicleId)}:${String(scope.deviceId)}`,
+    'utf8',
+  );
+}
+
+function encodeRevocationCursor(
+  scope: RevocationCursorScope,
+  position: RevocationCursorPosition,
+  secrets: readonly Buffer[] | undefined,
+): string {
+  const [key] = resolveCursorSecrets(secrets);
+  const iv = randomBytes(CURSOR_IV_BYTES);
+  const cipher = createCipheriv('aes-256-gcm', key!, iv);
+  cipher.setAAD(revocationCursorAad(scope));
+  const plaintext = Buffer.from(
+    JSON.stringify({ c: position.revokedAtIso, i: position.id }),
+    'utf8',
+  );
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([Buffer.from([DEVICE_CURSOR_VERSION]), iv, tag, ciphertext]).toString(
+    'base64url',
+  );
+}
+
+function decodeRevocationCursor(
+  cursor: string,
+  scope: RevocationCursorScope,
+  secrets: readonly Buffer[] | undefined,
+): RevocationCursorPosition {
+  if (cursor.length === 0 || cursor.length > MAX_CURSOR_LENGTH || !CURSOR_PATTERN.test(cursor)) {
+    throw invalidCursorError();
+  }
+  const token = Buffer.from(cursor, 'base64url');
+  if (
+    token.toString('base64url') !== cursor ||
+    token.length < 1 + CURSOR_IV_BYTES + CURSOR_AUTH_TAG_BYTES + 1 ||
+    token[0] !== DEVICE_CURSOR_VERSION
+  ) {
+    throw invalidCursorError();
+  }
+  const iv = token.subarray(1, 1 + CURSOR_IV_BYTES);
+  const tag = token.subarray(1 + CURSOR_IV_BYTES, 1 + CURSOR_IV_BYTES + CURSOR_AUTH_TAG_BYTES);
+  const ciphertext = token.subarray(1 + CURSOR_IV_BYTES + CURSOR_AUTH_TAG_BYTES);
+  const aad = revocationCursorAad(scope);
+
+  let decodedJson: unknown;
+  let decrypted = false;
+  for (const key of resolveCursorSecrets(secrets)) {
+    try {
+      const decipher = createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAAD(aad);
+      decipher.setAuthTag(tag);
+      const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      decodedJson = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext));
+      decrypted = true;
+      break;
+    } catch {
+      // Try next valid key in keyring rotation window or reject below
+    }
+  }
+  if (!decrypted) {
+    throw invalidCursorError();
+  }
+  const parsed = deviceCursorPlaintextSchema.safeParse(decodedJson);
+  if (!parsed.success) {
+    throw invalidCursorError();
+  }
+  const parsedDate = new Date(parsed.data.c);
+  if (Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString() !== parsed.data.c) {
+    throw invalidCursorError();
+  }
+  return { revokedAtIso: parsed.data.c, id: parsed.data.i };
+}
+
+/**
+ * Re-authenticates and authorizes the canonical `OWNER` of an `ACTIVE` vehicle on every request
+ * (including idempotent retries, §7). Non-owner `MEMBER`s never reach the mutation/history upstream:
+ * they receive `403 FORBIDDEN` if the device is visible to them, or `404 NOT_FOUND` otherwise.
+ * Former owners, suspended/revoked memberships, or archived vehicles uniformly receive `404`.
+ */
+async function requireCanonicalOwnerForDevice(
+  action:
+    | 'device.credential_revoke'
+    | 'device.credential_rotate_challenge'
+    | 'device.credential_rotate'
+    | 'device.compromise'
+    | 'device.revocation_list',
+  vehicleId: Types.ObjectId,
+  deviceId: Types.ObjectId,
+  actorUserId: Types.ObjectId,
+  ctx: VehicleDeviceOperationContext,
+): Promise<MembershipRecord> {
+  const audit = ctx.audit ?? defaultAuditLogger;
+  const now = ctx.now ?? new Date();
+
+  const subject = await loadActiveVehicleSubject(vehicleId, actorUserId, audit);
+  if (!subject) {
+    throw new VehicleServiceError('NOT_FOUND', 'Device not found');
+  }
+
+  if (subject.membership.role === 'OWNER') {
+    return subject.membership;
+  }
+
+  let snapshot: VerifiedDeviceSnapshot | null;
+  try {
+    snapshot = await ctx.deviceClient.getDeviceById(String(deviceId));
+  } catch (error) {
+    if (error instanceof DeviceUpstreamDomainError && error.status === 404) {
+      throw new VehicleServiceError('NOT_FOUND', 'Device not found');
+    }
+    if (error instanceof DeviceUpstreamDomainError && error.code === 'INCONSISTENT_DEVICE_STATE') {
+      throw new VehicleServiceError('NOT_FOUND', 'Device not found');
+    }
+    if (error instanceof DeviceUpstreamDomainError) {
+      throw mapDomainErrorForMutation(error);
+    }
+    throw error;
+  }
+
+  if (!snapshot || snapshot.record.vehicleId !== String(vehicleId)) {
+    throw new VehicleServiceError('NOT_FOUND', 'Device not found');
+  }
+
+  const deviceVisible = await canSubjectReadDeviceSnapshot(subject, actorUserId, snapshot, now);
+  audit({
+    action,
+    actorUserId: String(actorUserId),
+    vehicleId: String(vehicleId),
+    targetId: String(deviceId),
+    outcome: 'denied',
+    reason: 'owner_required',
+  });
+  if (deviceVisible) {
+    throw new VehicleServiceError(
+      'FORBIDDEN',
+      'Only the canonical vehicle owner may perform cryptographic device administration or view revocation history',
+    );
+  }
+  throw new VehicleServiceError('NOT_FOUND', 'Device not found');
+}
+
+export async function revokeVehicleDeviceCredential(
+  vehicleId: Types.ObjectId,
+  deviceId: Types.ObjectId,
+  credentialId: Types.ObjectId,
+  actorUserId: Types.ObjectId,
+  input: {
+    reason: DeviceCredentialRevocationReason;
+    idempotencyKey: string;
+  },
+  ctx: VehicleDeviceOperationContext,
+): Promise<{
+  replayed: boolean;
+  receipt: DeviceCredentialRevocationReceipt;
+  currentDevice: DeviceDetail;
+}> {
+  const audit = ctx.audit ?? defaultAuditLogger;
+  const ownerMembership = await requireCanonicalOwnerForDevice(
+    'device.credential_revoke',
+    vehicleId,
+    deviceId,
+    actorUserId,
+    ctx,
+  );
+
+  try {
+    const outcome = await ctx.deviceClient.revokeDeviceCredential({
+      deviceId: String(deviceId),
+      credentialId: String(credentialId),
+      vehicleId: String(vehicleId),
+      userId: String(actorUserId),
+      membershipId: String(ownerMembership._id),
+      reason: input.reason,
+      idempotencyKey: input.idempotencyKey,
+    });
+    audit({
+      action: 'device.credential_revoke',
+      actorUserId: String(actorUserId),
+      vehicleId: String(vehicleId),
+      targetId: String(deviceId),
+      outcome: 'success',
+      reason: outcome.receipt.reason,
+    });
+    return {
+      replayed: outcome.replayed,
+      receipt: outcome.receipt,
+      currentDevice: outcome.currentSnapshot.publicDetail,
+    };
+  } catch (error) {
+    if (error instanceof DeviceUpstreamDomainError) {
+      throw mapDomainErrorForMutation(error);
+    }
+    throw error;
+  }
+}
+
+export async function issueVehicleDeviceRotationChallenge(
+  vehicleId: Types.ObjectId,
+  deviceId: Types.ObjectId,
+  actorUserId: Types.ObjectId,
+  input: { newPublicKey: string },
+  ctx: VehicleDeviceOperationContext,
+): Promise<DeviceCredentialRotationChallenge> {
+  const audit = ctx.audit ?? defaultAuditLogger;
+  const ownerMembership = await requireCanonicalOwnerForDevice(
+    'device.credential_rotate_challenge',
+    vehicleId,
+    deviceId,
+    actorUserId,
+    ctx,
+  );
+
+  let snapshot: VerifiedDeviceSnapshot | null;
+  try {
+    snapshot = await ctx.deviceClient.getDeviceById(String(deviceId));
+  } catch (error) {
+    if (error instanceof DeviceUpstreamDomainError) {
+      throw mapDomainErrorForMutation(error);
+    }
+    throw error;
+  }
+
+  if (!snapshot || snapshot.record.vehicleId !== String(vehicleId)) {
+    throw new VehicleServiceError('NOT_FOUND', 'Device not found');
+  }
+  if (snapshot.record.status === 'REVOKED') {
+    throw new VehicleServiceError('CONFLICT', 'Revoked devices cannot rotate credentials');
+  }
+  if (snapshot.record.status === 'COMPROMISED') {
+    throw new VehicleServiceError(
+      'CONFLICT',
+      'Compromised devices cannot perform normal credential rotation',
+    );
+  }
+  if (snapshot.record.status !== 'ACTIVE') {
+    throw new VehicleServiceError('CONFLICT', 'Only ACTIVE devices can rotate credentials');
+  }
+  if (!snapshot.record.credential.usable || !snapshot.record.operational) {
+    throw new VehicleServiceError('CONFLICT', 'Device credential is not usable');
+  }
+
+  try {
+    const challenge = await ctx.deviceClient.createRotationChallenge({
+      deviceId: String(deviceId),
+      vehicleId: String(vehicleId),
+      userId: String(actorUserId),
+      membershipId: String(ownerMembership._id),
+      expectedPreviousCredentialId: snapshot.record.credential.credentialId,
+      expectedPreviousFingerprint: snapshot.record.credential.fingerprint,
+      newPublicKey: input.newPublicKey,
+    });
+    audit({
+      action: 'device.credential_rotate_challenge',
+      actorUserId: String(actorUserId),
+      vehicleId: String(vehicleId),
+      targetId: String(deviceId),
+      outcome: 'success',
+    });
+    return challenge;
+  } catch (error) {
+    if (error instanceof DeviceUpstreamDomainError) {
+      throw mapDomainErrorForMutation(error);
+    }
+    throw error;
+  }
+}
+
+export async function completeVehicleDeviceCredentialRotation(
+  vehicleId: Types.ObjectId,
+  deviceId: Types.ObjectId,
+  actorUserId: Types.ObjectId,
+  input: {
+    challengeId: string;
+    challenge: string;
+    newPublicKey: string;
+    previousSignature: string;
+    newSignature: string;
+    idempotencyKey: string;
+  },
+  ctx: VehicleDeviceOperationContext,
+): Promise<{
+  replayed: boolean;
+  receipt: DeviceCredentialRotationReceipt;
+  currentDevice: DeviceDetail;
+}> {
+  const audit = ctx.audit ?? defaultAuditLogger;
+  const ownerMembership = await requireCanonicalOwnerForDevice(
+    'device.credential_rotate',
+    vehicleId,
+    deviceId,
+    actorUserId,
+    ctx,
+  );
+
+  try {
+    const outcome = await ctx.deviceClient.completeCredentialRotation({
+      deviceId: String(deviceId),
+      vehicleId: String(vehicleId),
+      userId: String(actorUserId),
+      membershipId: String(ownerMembership._id),
+      challengeId: input.challengeId,
+      challenge: input.challenge,
+      newPublicKey: input.newPublicKey,
+      previousSignature: input.previousSignature,
+      newSignature: input.newSignature,
+      idempotencyKey: input.idempotencyKey,
+    });
+    audit({
+      action: 'device.credential_rotate',
+      actorUserId: String(actorUserId),
+      vehicleId: String(vehicleId),
+      targetId: String(deviceId),
+      outcome: 'success',
+    });
+    return {
+      replayed: outcome.replayed,
+      receipt: outcome.receipt,
+      currentDevice: outcome.currentSnapshot.publicDetail,
+    };
+  } catch (error) {
+    if (error instanceof DeviceUpstreamDomainError) {
+      throw mapDomainErrorForMutation(error);
+    }
+    throw error;
+  }
+}
+
+export async function compromiseVehicleDevice(
+  vehicleId: Types.ObjectId,
+  deviceId: Types.ObjectId,
+  actorUserId: Types.ObjectId,
+  input: { idempotencyKey: string },
+  ctx: VehicleDeviceOperationContext,
+): Promise<{
+  replayed: boolean;
+  receipt: DeviceCompromiseReceipt;
+  currentDevice: DeviceDetail;
+}> {
+  const audit = ctx.audit ?? defaultAuditLogger;
+  const ownerMembership = await requireCanonicalOwnerForDevice(
+    'device.compromise',
+    vehicleId,
+    deviceId,
+    actorUserId,
+    ctx,
+  );
+
+  try {
+    const outcome = await ctx.deviceClient.compromiseDevice({
+      deviceId: String(deviceId),
+      vehicleId: String(vehicleId),
+      userId: String(actorUserId),
+      membershipId: String(ownerMembership._id),
+      idempotencyKey: input.idempotencyKey,
+    });
+    audit({
+      action: 'device.compromise',
+      actorUserId: String(actorUserId),
+      vehicleId: String(vehicleId),
+      targetId: String(deviceId),
+      outcome: 'success',
+    });
+    return {
+      replayed: outcome.replayed,
+      receipt: outcome.receipt,
+      currentDevice: outcome.currentSnapshot.publicDetail,
+    };
+  } catch (error) {
+    if (error instanceof DeviceUpstreamDomainError) {
+      throw mapDomainErrorForMutation(error);
+    }
+    throw error;
+  }
+}
+
+export async function listVehicleDeviceRevocations(
+  vehicleId: Types.ObjectId,
+  deviceId: Types.ObjectId,
+  actorUserId: Types.ObjectId,
+  query: { limit?: number; cursor?: string },
+  ctx: VehicleDeviceOperationContext,
+): Promise<{ revocations: DeviceRevocationHistoryItem[]; nextCursor: string | null }> {
+  const audit = ctx.audit ?? defaultAuditLogger;
+  const limit = validatePageLimit(query.limit);
+  const cursorScope: RevocationCursorScope = { actorUserId, vehicleId, deviceId };
+  const initialPosition =
+    query.cursor === undefined
+      ? null
+      : decodeRevocationCursor(query.cursor, cursorScope, ctx.cursorSecrets);
+
+  await requireCanonicalOwnerForDevice(
+    'device.revocation_list',
+    vehicleId,
+    deviceId,
+    actorUserId,
+    ctx,
+  );
+
+  try {
+    const batch = await ctx.deviceClient.listDeviceRevocationsBatch({
+      deviceId: String(deviceId),
+      vehicleId: String(vehicleId),
+      limit,
+      ...(initialPosition
+        ? { afterRevokedAt: initialPosition.revokedAtIso, afterId: initialPosition.id }
+        : {}),
+    });
+    const nextCursor =
+      batch.hasMore && batch.items.length > 0
+        ? encodeRevocationCursor(
+            cursorScope,
+            {
+              revokedAtIso: batch.items[batch.items.length - 1]!.revokedAt,
+              id: batch.items[batch.items.length - 1]!.revocationId,
+            },
+            ctx.cursorSecrets,
+          )
+        : null;
+    audit({
+      action: 'device.revocation_list',
+      actorUserId: String(actorUserId),
+      vehicleId: String(vehicleId),
+      targetId: String(deviceId),
+      outcome: 'success',
+    });
+    return {
+      revocations: batch.items,
+      nextCursor,
+    };
   } catch (error) {
     if (error instanceof DeviceUpstreamDomainError) {
       throw mapDomainErrorForMutation(error);

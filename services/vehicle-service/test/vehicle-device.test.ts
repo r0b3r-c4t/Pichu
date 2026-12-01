@@ -23,11 +23,17 @@ import {
   verifyExternalResourceBinding,
 } from '../src/services/resource-authorization.service.js';
 import {
+  completeVehicleDeviceCredentialRotation,
+  compromiseVehicleDevice,
   getDirectDeviceDetail,
   getVehicleScopedDeviceDetail,
+  issueVehicleDeviceRotationChallenge,
+  listVehicleDeviceRevocations,
   listVehicleDevices,
   MAX_DEVICE_SCAN_BATCHES,
   revokeVehicleDevice,
+  revokeVehicleDeviceCredential,
+  updateVehicleDeviceMetadata,
 } from '../src/services/vehicle-device.service.js';
 import { VehicleServiceError } from '../src/services/vehicle-errors.js';
 import { createVehicleTestApp, v2Headers } from './v2-fixture.js';
@@ -71,10 +77,12 @@ function makeInternalRecord(
     createdAt: nowIso,
     updatedAt: nowIso,
     linkedAt: nowIso,
+    compromisedAt: null,
     revokedAt: null,
     revocationReason: null,
     requestedByUserId: requesterId,
     requestedByMembershipId: membershipId,
+    compromisedByUserId: null,
     revokedByUserId: null,
     ...overrides,
   };
@@ -86,6 +94,7 @@ test('toPublicDeviceDetail strips internal audit/membership fields and rejects s
 
   assert.equal('requestedByUserId' in projected, false);
   assert.equal('requestedByMembershipId' in projected, false);
+  assert.equal('compromisedByUserId' in projected, false);
   assert.equal('revokedByUserId' in projected, false);
   assert.equal('publicKey' in projected.credential, false);
   assert.equal(projected.deviceId, internal.deviceId);
@@ -314,6 +323,7 @@ test('DeviceServiceClient mints VerifiedExternalResourceBinding solely for opera
     probeErr4a instanceof DeviceUpstreamUnavailableError && probeErr4a.reason === 'PROTOCOL_ERROR',
   );
 
+  const probeCredId = String(new Types.ObjectId());
   upstreamStatus = 201;
   upstreamBody = {
     data: {
@@ -321,7 +331,7 @@ test('DeviceServiceClient mints VerifiedExternalResourceBinding solely for opera
       challengeId: String(new Types.ObjectId()),
       deviceId: String(deviceId),
       vehicleId: String(new Types.ObjectId()), // wrong vehicleId!
-      credentialId: String(new Types.ObjectId()),
+      credentialId: probeCredId,
       requestedByUserId: String(actorUserId),
       challenge: 'ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8',
       expiresAt: '2026-11-27T01:05:00.000Z',
@@ -333,6 +343,7 @@ test('DeviceServiceClient mints VerifiedExternalResourceBinding solely for opera
       vehicleId: String(vehicleId),
       userId: String(actorUserId),
       membershipId: String(membershipId),
+      expectedCredentialId: probeCredId,
     });
   });
   assert.ok(
@@ -599,6 +610,21 @@ test('listVehicleDevices handles >5 unauthorized batches without data loss, leak
       throw new Error('unused');
     },
     async revokeDevice() {
+      throw new Error('unused');
+    },
+    async revokeDeviceCredential() {
+      throw new Error('unused');
+    },
+    async createRotationChallenge() {
+      throw new Error('unused');
+    },
+    async completeCredentialRotation() {
+      throw new Error('unused');
+    },
+    async compromiseDevice() {
+      throw new Error('unused');
+    },
+    async listDeviceRevocationsBatch() {
       throw new Error('unused');
     },
   };
@@ -900,6 +926,21 @@ test('authorization matrix rules: VEHICLE grants cannot grant device:read and re
         revokedAt = '2026-11-27T02:01:00.000Z';
       }
       return currentSnapshot();
+    },
+    async revokeDeviceCredential() {
+      throw new Error('unused');
+    },
+    async createRotationChallenge() {
+      throw new Error('unused');
+    },
+    async completeCredentialRotation() {
+      throw new Error('unused');
+    },
+    async compromiseDevice() {
+      throw new Error('unused');
+    },
+    async listDeviceRevocationsBatch() {
+      throw new Error('unused');
     },
   };
 
@@ -1440,6 +1481,7 @@ test('DeviceServiceClient accepts only challenges bound to the expected device, 
         vehicleId: probe.ids.vehicleId,
         userId: probe.ids.userId,
         membershipId: probe.ids.membershipId,
+        expectedCredentialId: challenge.credentialId,
       });
       assert.deepEqual(issued, challenge);
     });
@@ -1450,6 +1492,11 @@ test('DeviceServiceClient accepts only challenges bound to the expected device, 
     ['foreign device', 201, { ...challenge, deviceId: String(new Types.ObjectId()) }],
     ['foreign vehicle', 201, { ...challenge, vehicleId: String(new Types.ObjectId()) }],
     ['foreign requester', 201, { ...challenge, requestedByUserId: String(new Types.ObjectId()) }],
+    [
+      'mismatched credentialId (TKT-016/017 contrast)',
+      201,
+      { ...challenge, credentialId: String(new Types.ObjectId()) },
+    ],
     ['other protocol', 201, { ...challenge, protocol: 'pichu-device-link-v0' }],
     ['missing credential', 201, { ...challenge, credentialId: undefined }],
     ['extra field', 201, { ...challenge, membershipId: probe.ids.membershipId }],
@@ -1498,4 +1545,616 @@ test('a timed-out link is never retried and its outcome is recovered by an autho
   assert.ok(recovered);
   assert.equal((recovered as VerifiedDeviceSnapshot).record.status, 'ACTIVE');
   assert.ok((recovered as VerifiedDeviceSnapshot).activeBinding);
+});
+
+test('TKT-017 D-02 validates COMPROMISED and COMPROMISED -> REVOKED records, rejects incoherent receipts, and never mints activeBinding from historical receipts', async (t) => {
+  const probe = createDeviceClientProbe(t);
+  const { active, pending, revoked } = probeRecords(probe.ids);
+  const COMPROMISED_AT = '2026-11-27T01:03:00.000Z';
+
+  const compromised = {
+    ...active,
+    status: 'COMPROMISED' as const,
+    operational: false,
+    compromisedAt: COMPROMISED_AT,
+    compromisedByUserId: probe.ids.userId,
+    credential: {
+      ...active.credential,
+      status: 'REVOKED' as const,
+      usable: false,
+      revokedAt: COMPROMISED_AT,
+    },
+  };
+  const compromisedThenRevoked = {
+    ...compromised,
+    status: 'REVOKED' as const,
+    revokedAt: REVOKED_AT,
+    revocationReason: 'SECURITY_COMPROMISE' as const,
+    revokedByUserId: probe.ids.userId,
+  };
+
+  // Valid COMPROMISED and COMPROMISED -> REVOKED snapshots never mint activeBinding
+  assert.equal(
+    await probe.run([{ status: 200, body: { data: compromised } }], async (client) => {
+      const snap = await client.getDeviceById(probe.ids.deviceId);
+      assert.ok(snap);
+      assert.equal(snap.activeBinding, null);
+      assert.equal(snap.publicDetail.compromisedAt, COMPROMISED_AT);
+      assert.equal('compromisedByUserId' in snap.publicDetail, false);
+    }),
+    undefined,
+  );
+  assert.equal(
+    await probe.run([{ status: 200, body: { data: compromisedThenRevoked } }], async (client) => {
+      const snap = await client.getDeviceById(probe.ids.deviceId);
+      assert.ok(snap);
+      assert.equal(snap.activeBinding, null);
+      assert.equal(snap.publicDetail.status, 'REVOKED');
+      assert.equal(snap.publicDetail.compromisedAt, COMPROMISED_AT);
+    }),
+    undefined,
+  );
+
+  // Contradictory COMPROMISED combinations fail closed with PROTOCOL_ERROR
+  for (const [label, bad] of [
+    ['ACTIVE with compromisedAt', { ...active, compromisedAt: COMPROMISED_AT }],
+    ['PENDING with compromisedByUserId', { ...pending, compromisedByUserId: probe.ids.userId }],
+    [
+      'COMPROMISED without compromisedAt',
+      { ...compromised, compromisedAt: null, compromisedByUserId: null },
+    ],
+    [
+      'COMPROMISED with ACTIVE credential',
+      { ...compromised, credential: { ...active.credential, usable: false } },
+    ],
+    [
+      'REVOKED with compromisedByUserId but null compromisedAt',
+      { ...revoked, compromisedByUserId: probe.ids.userId, compromisedAt: null },
+    ],
+  ] as const) {
+    const err = await probe.run([{ status: 200, body: { data: bad } }], async (client) => {
+      await client.getDeviceById(probe.ids.deviceId);
+    });
+    assert.ok(isProtocolError(err), `D-02 COMPROMISED check: ${label}`);
+  }
+
+  // Rotation challenge contrasts previousCredentialId, previousFingerprint, and newFingerprint
+  const nextKey = generateKeyPairSync('ed25519')
+    .publicKey.export({ type: 'spki', format: 'pem' })
+    .toString()
+    .trim();
+  const nextDer = Buffer.from(
+    nextKey
+      .replace('-----BEGIN PUBLIC KEY-----', '')
+      .replace('-----END PUBLIC KEY-----', '')
+      .replace(/\s+/g, ''),
+    'base64',
+  );
+  const nextFp = `sha256:${createHash('sha256').update(nextDer).digest('hex')}`;
+  const validRotChallenge = {
+    protocol: 'pichu-device-cred-rotate-v1',
+    challengeId: String(new Types.ObjectId()),
+    deviceId: probe.ids.deviceId,
+    vehicleId: probe.ids.vehicleId,
+    actorUserId: probe.ids.userId,
+    actorMembershipId: probe.ids.membershipId,
+    previousCredentialId: active.credential.credentialId,
+    previousFingerprint: active.credential.fingerprint,
+    newFingerprint: nextFp,
+    challenge: 'ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8',
+    expiresAt: '2026-11-27T01:05:00.000Z',
+  };
+
+  assert.equal(
+    await probe.run([{ status: 201, body: { data: validRotChallenge } }], async (client) => {
+      const res = await client.createRotationChallenge({
+        deviceId: probe.ids.deviceId,
+        vehicleId: probe.ids.vehicleId,
+        userId: probe.ids.userId,
+        membershipId: probe.ids.membershipId,
+        expectedPreviousCredentialId: active.credential.credentialId,
+        expectedPreviousFingerprint: active.credential.fingerprint,
+        newPublicKey: nextKey,
+      });
+      assert.equal(res.newFingerprint, nextFp);
+    }),
+    undefined,
+  );
+
+  for (const [label, mutated] of [
+    [
+      'mismatched previousCredentialId',
+      { ...validRotChallenge, previousCredentialId: String(new Types.ObjectId()) },
+    ],
+    [
+      'mismatched previousFingerprint',
+      { ...validRotChallenge, previousFingerprint: `sha256:${'f'.repeat(64)}` },
+    ],
+    [
+      'mismatched newFingerprint',
+      { ...validRotChallenge, newFingerprint: `sha256:${'e'.repeat(64)}` },
+    ],
+  ] as const) {
+    const err = await probe.run([{ status: 201, body: { data: mutated } }], async (client) => {
+      await client.createRotationChallenge({
+        deviceId: probe.ids.deviceId,
+        vehicleId: probe.ids.vehicleId,
+        userId: probe.ids.userId,
+        membershipId: probe.ids.membershipId,
+        expectedPreviousCredentialId: active.credential.credentialId,
+        expectedPreviousFingerprint: active.credential.fingerprint,
+        newPublicKey: nextKey,
+      });
+    });
+    assert.ok(isProtocolError(err), `rotation challenge contrast: ${label}`);
+  }
+
+  // Rotation replay after subsequent COMPROMISED or REVOKED succeeds with live currentDevice and ZERO activeBinding!
+  const newCredId = String(new Types.ObjectId());
+  const rotReceipt = {
+    operation: 'CREDENTIAL_ROTATION' as const,
+    deviceId: probe.ids.deviceId,
+    vehicleId: probe.ids.vehicleId,
+    previousCredentialId: active.credential.credentialId,
+    previousKeyId: active.credential.keyId,
+    previousFingerprint: active.credential.fingerprint,
+    revocationId: String(new Types.ObjectId()),
+    revocationReason: 'CREDENTIAL_ROTATED' as const,
+    newCredentialId: newCredId,
+    newKeyId: `dk_${'B'.repeat(22)}`,
+    newFingerprint: nextFp,
+    rotatedAt: '2026-11-27T01:02:00.000Z',
+  };
+
+  // Fresh rotation claiming COMPROMISED is a PROTOCOL_ERROR, whereas replayed=true allows COMPROMISED & REVOKED
+  assert.ok(
+    isProtocolError(
+      await probe.run(
+        [
+          {
+            status: 200,
+            body: { replayed: false, receipt: rotReceipt, currentDevice: compromised },
+          },
+        ],
+        async (client) => {
+          await client.completeCredentialRotation({
+            deviceId: probe.ids.deviceId,
+            vehicleId: probe.ids.vehicleId,
+            userId: probe.ids.userId,
+            membershipId: probe.ids.membershipId,
+            challengeId: validRotChallenge.challengeId,
+            challenge: validRotChallenge.challenge,
+            newPublicKey: nextKey,
+            previousSignature: 'A'.repeat(86),
+            newSignature: 'B'.repeat(86),
+            idempotencyKey: 'idem-fresh-bad',
+          });
+        },
+      ),
+    ),
+  );
+
+  for (const liveAfter of [compromised, compromisedThenRevoked]) {
+    assert.equal(
+      await probe.run(
+        [
+          {
+            status: 200,
+            body: { replayed: true, receipt: rotReceipt, currentDevice: liveAfter },
+          },
+        ],
+        async (client) => {
+          const replayed = await client.completeCredentialRotation({
+            deviceId: probe.ids.deviceId,
+            vehicleId: probe.ids.vehicleId,
+            userId: probe.ids.userId,
+            membershipId: probe.ids.membershipId,
+            challengeId: validRotChallenge.challengeId,
+            challenge: validRotChallenge.challenge,
+            newPublicKey: nextKey,
+            previousSignature: 'A'.repeat(86),
+            newSignature: 'B'.repeat(86),
+            idempotencyKey: 'idem-replay-ok',
+          });
+          assert.equal(replayed.replayed, true);
+          assert.equal(replayed.receipt.newCredentialId, newCredId);
+          assert.equal(replayed.currentSnapshot.record.status, liveAfter.status);
+          assert.equal(replayed.currentSnapshot.activeBinding, null);
+          assert.equal('activeBinding' in replayed.receipt, false);
+        },
+      ),
+      undefined,
+    );
+  }
+});
+
+test('TKT-017 Vehicle enforces OWNER-only lifecycle, reauthorizes retries without state pre-blocking, isolates revocation cursors, and propagates 400/409 idempotency errors over HTTP', async (t) => {
+  const vehicleId = new Types.ObjectId();
+  const ownerUserId = new Types.ObjectId();
+  const ownerMembershipId = new Types.ObjectId();
+  const memberUserId = new Types.ObjectId();
+  const memberMembershipId = new Types.ObjectId();
+  const deviceId = new Types.ObjectId();
+  const credAId = new Types.ObjectId();
+  const now = new Date('2026-11-28T10:00:00.000Z');
+  const cursorSecrets = [randomBytes(32)];
+
+  let vehicleArchived = false;
+  let memberPermissions: string[] = ['vehicle:manage', 'device:link', 'device:read'];
+
+  t.mock.method(
+    resourceAuthorization,
+    'resolveSubject',
+    async (_vehId: Types.ObjectId, actorId: Types.ObjectId) => {
+      if (vehicleArchived) {
+        return { resolved: false, reason: 'VEHICLE_ARCHIVED' } as never;
+      }
+      if (actorId.equals(ownerUserId)) {
+        return {
+          resolved: true,
+          subject: {
+            vehicle: {
+              _id: vehicleId,
+              name: 'Mazda 3',
+              make: 'Mazda',
+              model: '3',
+              generation: 'BL',
+              trim: '2.0',
+              year: 2011,
+              bodyStyle: 'sedan',
+              ownerUserId,
+              archivedAt: null,
+            },
+            membership: {
+              _id: ownerMembershipId,
+              vehicleId,
+              userId: ownerUserId,
+              role: 'OWNER',
+              permissions: [],
+              status: 'ACTIVE',
+              revokedAt: null,
+            },
+          },
+        } as never;
+      }
+      if (actorId.equals(memberUserId)) {
+        return {
+          resolved: true,
+          subject: {
+            vehicle: {
+              _id: vehicleId,
+              name: 'Mazda 3',
+              make: 'Mazda',
+              model: '3',
+              generation: 'BL',
+              trim: '2.0',
+              year: 2011,
+              bodyStyle: 'sedan',
+              ownerUserId,
+              archivedAt: null,
+            },
+            membership: {
+              _id: memberMembershipId,
+              vehicleId,
+              userId: memberUserId,
+              role: 'MEMBER',
+              permissions: memberPermissions,
+              status: 'ACTIVE',
+              revokedAt: null,
+            },
+          },
+        } as never;
+      }
+      return { resolved: false, reason: 'NO_MEMBERSHIP' } as never;
+    },
+  );
+
+  const compromisedRecord = makeInternalRecord({
+    deviceId: String(deviceId),
+    vehicleId: String(vehicleId),
+    status: 'COMPROMISED',
+    operational: false,
+    compromisedAt: now.toISOString(),
+    compromisedByUserId: String(ownerUserId),
+    credential: {
+      credentialId: String(credAId),
+      keyId: `dk_${'A'.repeat(22)}`,
+      algorithm: 'Ed25519',
+      fingerprint: `sha256:${'a'.repeat(64)}`,
+      status: 'REVOKED',
+      usable: false,
+      activatedAt: now.toISOString(),
+      expiresAt: null,
+      revokedAt: now.toISOString(),
+    },
+  });
+  const compromisedSnap: VerifiedDeviceSnapshot = {
+    record: compromisedRecord,
+    publicDetail: toPublicDeviceDetail(compromisedRecord),
+    activeBinding: null,
+  };
+
+  let upstreamMutationCalls = 0;
+  const stubClient: DeviceServiceClient = {
+    async registerDevice() {
+      throw new Error('unused');
+    },
+    async getDeviceById() {
+      return compromisedSnap;
+    },
+    async listVehicleDevicesBatch() {
+      return { items: [compromisedSnap], hasMore: false };
+    },
+    async updateDeviceMetadata() {
+      throw new Error('unused');
+    },
+    async createChallenge() {
+      throw new Error('unused');
+    },
+    async completeLink() {
+      throw new Error('unused');
+    },
+    async revokeDevice() {
+      throw new Error('unused');
+    },
+    async revokeDeviceCredential() {
+      upstreamMutationCalls += 1;
+      return {
+        replayed: true,
+        receipt: {
+          operation: 'CREDENTIAL_REVOCATION',
+          deviceId: String(deviceId),
+          vehicleId: String(vehicleId),
+          credentialId: String(credAId),
+          keyId: `dk_${'A'.repeat(22)}`,
+          fingerprint: `sha256:${'a'.repeat(64)}`,
+          status: 'REVOKED',
+          revocationId: String(new Types.ObjectId()),
+          revocationTargetType: 'CREDENTIAL',
+          reason: 'CREDENTIAL_ROTATED',
+          actorType: 'USER',
+          revokedAt: now.toISOString(),
+          created: false,
+        },
+        currentSnapshot: compromisedSnap,
+      };
+    },
+    async createRotationChallenge() {
+      upstreamMutationCalls += 1;
+      throw new Error('unused');
+    },
+    async completeCredentialRotation() {
+      upstreamMutationCalls += 1;
+      return {
+        replayed: true,
+        receipt: {
+          operation: 'CREDENTIAL_ROTATION',
+          deviceId: String(deviceId),
+          vehicleId: String(vehicleId),
+          previousCredentialId: String(credAId),
+          previousKeyId: `dk_${'A'.repeat(22)}`,
+          previousFingerprint: `sha256:${'a'.repeat(64)}`,
+          revocationId: String(new Types.ObjectId()),
+          revocationReason: 'CREDENTIAL_ROTATED',
+          newCredentialId: String(new Types.ObjectId()),
+          newKeyId: `dk_${'B'.repeat(22)}`,
+          newFingerprint: `sha256:${'b'.repeat(64)}`,
+          rotatedAt: now.toISOString(),
+        },
+        currentSnapshot: compromisedSnap,
+      };
+    },
+    async compromiseDevice(input) {
+      upstreamMutationCalls += 1;
+      if (input.idempotencyKey === 'idem-conflict') {
+        throw new DeviceUpstreamDomainError(409, 'IDEMPOTENCY_KEY_CONFLICT');
+      }
+      return {
+        replayed: true,
+        receipt: {
+          operation: 'DEVICE_COMPROMISE',
+          deviceId: String(deviceId),
+          vehicleId: String(vehicleId),
+          compromisedAt: now.toISOString(),
+          credentialRevocationId: String(new Types.ObjectId()),
+          revokedCredentialId: String(credAId),
+          created: true,
+        },
+        currentSnapshot: compromisedSnap,
+      };
+    },
+    async listDeviceRevocationsBatch(input) {
+      return {
+        items: [
+          {
+            revocationId: String(new Types.ObjectId()),
+            targetType: 'CREDENTIAL',
+            deviceId: input.deviceId,
+            vehicleId: input.vehicleId,
+            credentialId: String(credAId),
+            fingerprint: `sha256:${'a'.repeat(64)}`,
+            reason: 'CREDENTIAL_ROTATED',
+            actorType: 'USER',
+            revokedAt: now.toISOString(),
+            createdAt: now.toISOString(),
+          },
+        ],
+        hasMore: !input.afterId,
+      };
+    },
+  };
+
+  // MEMBER with vehicle:manage can see COMPROMISED device -> receives 403 FORBIDDEN on all 5 OWNER-only endpoints without mutating Device!
+  for (const op of [
+    () =>
+      revokeVehicleDeviceCredential(
+        vehicleId,
+        deviceId,
+        credAId,
+        memberUserId,
+        { reason: 'LOST', idempotencyKey: 'idem-1' },
+        { deviceClient: stubClient, now },
+      ),
+    () =>
+      issueVehicleDeviceRotationChallenge(
+        vehicleId,
+        deviceId,
+        memberUserId,
+        { newPublicKey: 'k' },
+        { deviceClient: stubClient, now },
+      ),
+    () =>
+      completeVehicleDeviceCredentialRotation(
+        vehicleId,
+        deviceId,
+        memberUserId,
+        {
+          challengeId: String(new Types.ObjectId()),
+          challenge: 'ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8',
+          newPublicKey: 'k',
+          previousSignature: 'A'.repeat(86),
+          newSignature: 'B'.repeat(86),
+          idempotencyKey: 'idem-1',
+        },
+        { deviceClient: stubClient, now },
+      ),
+    () =>
+      compromiseVehicleDevice(
+        vehicleId,
+        deviceId,
+        memberUserId,
+        { idempotencyKey: 'idem-1' },
+        { deviceClient: stubClient, now },
+      ),
+    () =>
+      listVehicleDeviceRevocations(
+        vehicleId,
+        deviceId,
+        memberUserId,
+        {},
+        { deviceClient: stubClient, now, cursorSecrets },
+      ),
+  ]) {
+    await assert.rejects(
+      op,
+      (err: unknown) => err instanceof VehicleServiceError && err.code === 'FORBIDDEN',
+    );
+  }
+  assert.equal(upstreamMutationCalls, 0, 'non-owner must never invoke Device mutations');
+
+  // MEMBER without vehicle:manage cannot see COMPROMISED device -> receives uniform 404 NOT_FOUND
+  memberPermissions = ['device:read'];
+  await assert.rejects(
+    () =>
+      compromiseVehicleDevice(
+        vehicleId,
+        deviceId,
+        memberUserId,
+        { idempotencyKey: 'idem-1' },
+        { deviceClient: stubClient, now },
+      ),
+    (err: unknown) => err instanceof VehicleServiceError && err.code === 'NOT_FOUND',
+  );
+
+  // Metadata PATCH on COMPROMISED device is rejected with 409 CONFLICT
+  await assert.rejects(
+    () =>
+      updateVehicleDeviceMetadata(
+        vehicleId,
+        deviceId,
+        ownerUserId,
+        { name: 'Frozen' },
+        { deviceClient: stubClient, now },
+      ),
+    (err: unknown) => err instanceof VehicleServiceError && err.code === 'CONFLICT',
+  );
+
+  // OWNER idempotent retry of rotation succeeds WITHOUT pre-blocking even though device is now COMPROMISED (§7)!
+  const replayedRot = await completeVehicleDeviceCredentialRotation(
+    vehicleId,
+    deviceId,
+    ownerUserId,
+    {
+      challengeId: String(new Types.ObjectId()),
+      challenge: 'ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8',
+      newPublicKey: 'k',
+      previousSignature: 'A'.repeat(86),
+      newSignature: 'B'.repeat(86),
+      idempotencyKey: 'idem-rot-1',
+    },
+    { deviceClient: stubClient, now },
+  );
+  assert.equal(replayedRot.replayed, true);
+  assert.equal(replayedRot.currentDevice.status, 'COMPROMISED');
+
+  // IDEMPOTENCY_KEY_CONFLICT maps cleanly to VehicleServiceError('IDEMPOTENCY_KEY_CONFLICT')
+  await assert.rejects(
+    () =>
+      compromiseVehicleDevice(
+        vehicleId,
+        deviceId,
+        ownerUserId,
+        { idempotencyKey: 'idem-conflict' },
+        { deviceClient: stubClient, now },
+      ),
+    (err: unknown) => err instanceof VehicleServiceError && err.code === 'IDEMPOTENCY_KEY_CONFLICT',
+  );
+
+  // Revocation history cursor is encrypted and bound to (actorUserId, vehicleId, deviceId)
+  const histPage1 = await listVehicleDeviceRevocations(
+    vehicleId,
+    deviceId,
+    ownerUserId,
+    { limit: 1 },
+    { deviceClient: stubClient, now, cursorSecrets },
+  );
+  assert.ok(histPage1.nextCursor);
+  await assert.rejects(
+    () =>
+      listVehicleDeviceRevocations(
+        vehicleId,
+        new Types.ObjectId(),
+        ownerUserId,
+        { limit: 1, cursor: histPage1.nextCursor! },
+        { deviceClient: stubClient, now, cursorSecrets },
+      ),
+    (err: unknown) => err instanceof VehicleServiceError && err.code === 'VALIDATION_ERROR',
+  );
+
+  // When vehicle is ARCHIVED (authorization lost), OWNER no longer recovers idempotent receipts (§7)
+  vehicleArchived = true;
+  const beforeCalls = upstreamMutationCalls;
+  await assert.rejects(
+    () =>
+      completeVehicleDeviceCredentialRotation(
+        vehicleId,
+        deviceId,
+        ownerUserId,
+        {
+          challengeId: String(new Types.ObjectId()),
+          challenge: 'ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8',
+          newPublicKey: 'k',
+          previousSignature: 'A'.repeat(86),
+          newSignature: 'B'.repeat(86),
+          idempotencyKey: 'idem-rot-1',
+        },
+        { deviceClient: stubClient, now },
+      ),
+    (err: unknown) => err instanceof VehicleServiceError && err.code === 'NOT_FOUND',
+  );
+  assert.equal(upstreamMutationCalls, beforeCalls);
+
+  // HTTP route boundary on Vehicle rejects missing Idempotency-Key with 400 VALIDATION_ERROR
+  const app = createVehicleTestApp();
+  t.after(async () => app.close());
+  const bodyBuf = Buffer.from(JSON.stringify({ userId: String(ownerUserId) }), 'utf8');
+  const path = `/vehicles/${String(vehicleId)}/devices/${String(deviceId)}/compromise`;
+  const missingHeaderRes = await app.inject({
+    method: 'POST',
+    url: path,
+    headers: v2Headers(bodyBuf, 'POST', path),
+    payload: bodyBuf,
+  });
+  assert.equal(missingHeaderRes.statusCode, 400);
+  assert.equal(missingHeaderRes.json().error, 'VALIDATION_ERROR');
 });

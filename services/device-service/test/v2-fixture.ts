@@ -17,7 +17,7 @@ export const vehicleKey: KeyEntry = { ...deviceKey, sender: 'vehicle-service' };
 export class TestNonceStore implements NonceStore {
   private readonly seen = new Set<string>();
   async assertReady(): Promise<void> {}
-  async reserve(input: NonceReservation, _signal: AbortSignal): Promise<'reserved' | 'replay'> {
+  async reserve(input: NonceReservation): Promise<'reserved' | 'replay'> {
     if (this.seen.has(input.nonce)) return 'replay';
     this.seen.add(input.nonce);
     return 'reserved';
@@ -61,7 +61,8 @@ export function v2Headers(
   body: Buffer,
   method: string,
   target: string,
-  sender = 'api-gateway',
+  sender: InternalUnsignedHeadersV2['x-service-name'] = 'api-gateway',
+  idempotencyKey?: string,
 ): Record<string, string> {
   const now = Date.now();
   const signingKey = sender === 'vehicle-service' ? vehicleKey : deviceKey;
@@ -75,6 +76,7 @@ export function v2Headers(
     'x-nonce': generateNonce(),
     'x-request-id': `req-${generateNonce()}`,
     'x-internal-deadline': String(now + 5000),
+    ...(idempotencyKey !== undefined ? { 'idempotency-key': idempotencyKey } : {}),
     ...(body.length ? { 'content-type': 'application/json' as const } : {}),
   };
   return {

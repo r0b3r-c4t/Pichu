@@ -2,10 +2,14 @@ import mongoose from 'mongoose';
 
 export type DeviceServiceErrorCode =
   | 'INVALID_DEVICE_KEY'
+  | 'INVALID_IDEMPOTENCY_KEY'
   | 'DEVICE_ALREADY_REGISTERED'
+  | 'CREDENTIAL_ALREADY_REGISTERED'
   | 'DEVICE_NOT_FOUND'
   | 'DEVICE_REVOKED'
+  | 'DEVICE_COMPROMISED'
   | 'DEVICE_NOT_LINKABLE'
+  | 'DEVICE_NOT_ROTATABLE'
   | 'UNVERIFIABLE_ENROLLMENT_CONTEXT'
   | 'ACTOR_MISMATCH'
   | 'INVALID_CHALLENGE'
@@ -16,6 +20,7 @@ export type DeviceServiceErrorCode =
   | 'INCONSISTENT_DEVICE_STATE'
   | 'INVALID_REVOCATION_REQUEST'
   | 'UNTRUSTED_REVOCATION_ACTOR'
+  | 'IDEMPOTENCY_KEY_CONFLICT'
   | 'DATABASE_UNAVAILABLE';
 
 export class DeviceServiceError extends Error {
@@ -27,6 +32,17 @@ export class DeviceServiceError extends Error {
     super(message, options);
     this.name = 'DeviceServiceError';
   }
+}
+
+export interface DeviceClockOptions {
+  readonly now?: Date;
+  readonly clock?: () => Date;
+}
+
+/** Resolves the timestamp inside each transaction attempt so retries never reuse a stale clock. */
+export function resolveAttemptNow(options?: DeviceClockOptions): Date {
+  if (options?.clock) return options.clock();
+  return options?.now ?? new Date();
 }
 
 /**

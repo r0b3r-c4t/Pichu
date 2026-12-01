@@ -5,9 +5,12 @@ import {
   DeviceCredentialModel,
   isCredentialUsable,
 } from '../src/models/device-credential.model.js';
+import { DeviceIdempotencyRecordModel } from '../src/models/device-idempotency.model.js';
 import { DeviceLinkChallengeModel } from '../src/models/device-link-challenge.model.js';
 import { DeviceRevocationModel } from '../src/models/device-revocation.model.js';
+import { DeviceRotationChallengeModel } from '../src/models/device-rotation-challenge.model.js';
 import { DeviceModel, updateTouchesLifecyclePaths } from '../src/models/device.model.js';
+import { computeCanonicalIdempotencyRequestHash } from '../src/services/device-idempotency.service.js';
 
 const fingerprint = `sha256:${'a'.repeat(64)}`;
 
@@ -144,6 +147,36 @@ test('revocation records validate target and trusted actor combinations without 
   for (const [, options] of DeviceRevocationModel.schema.indexes()) {
     assert.equal(options.expireAfterSeconds, undefined);
   }
+  const cursorIdx = DeviceRevocationModel.schema
+    .indexes()
+    .find(([, options]) => options.name === 'device_revocation_device_history_cursor_idx');
+  assert.deepEqual(cursorIdx?.[0], { deviceId: 1, revokedAt: -1, _id: -1 });
+  await assertValid(
+    new DeviceRevocationModel({
+      ...base,
+      targetType: 'CREDENTIAL',
+      credentialId: new Types.ObjectId(),
+      fingerprint,
+      reason: 'CREDENTIAL_ROTATED',
+      actor: { type: 'USER', userId: new Types.ObjectId(), service: 'vehicle-service' },
+    }),
+  );
+  await assertInvalid(
+    new DeviceRevocationModel({
+      ...base,
+      targetType: 'DEVICE',
+      reason: 'CREDENTIAL_ROTATED',
+    }),
+  );
+  await assertInvalid(
+    new DeviceRevocationModel({
+      ...base,
+      targetType: 'CREDENTIAL',
+      credentialId: new Types.ObjectId(),
+      fingerprint,
+      reason: 'REGISTRATION_CANCELLED',
+    }),
+  );
 });
 
 test('challenges bind device, credential, vehicle, requester and membership and expire by TTL only', async () => {
@@ -260,11 +293,14 @@ test('device write guard rejects unsafe Mongoose modalities before reaching Mong
   };
   for (const [label, fields] of [
     ['ACTIVE', { status: 'ACTIVE' }],
+    ['COMPROMISED', { status: 'COMPROMISED', compromisedAt: new Date() }],
     ['REVOKED', { status: 'REVOKED', revokedAt: new Date(), revocationId: new Types.ObjectId() }],
     ['without vehicleId', { vehicleId: null }],
     ['without requester', { requestedByUserId: null }],
     ['PENDING with link actor', { linkedByUserId: new Types.ObjectId() }],
     ['PENDING with linkedAt', { linkedAt: new Date() }],
+    ['PENDING with compromisedAt', { compromisedAt: new Date() }],
+    ['PENDING with compromisedByUserId', { compromisedByUserId: new Types.ObjectId() }],
     ['PENDING with revokedAt', { revokedAt: new Date() }],
     ['PENDING with revocationId', { revocationId: new Types.ObjectId() }],
   ] as Array<[string, Record<string, unknown>]>) {
@@ -276,6 +312,195 @@ test('device write guard rejects unsafe Mongoose modalities before reaching Mong
   for (const [label, run] of rejected) {
     await assert.rejects(run, isGuardError, label);
   }
+});
+
+test('DeviceCredentialModel write guard blocks deletion, replacements, upserts, pipelines, multi-doc revocations and unvalidated invalid inserts', async () => {
+  const isCredGuardError = (error: unknown) =>
+    error instanceof Error && error.name === 'DeviceCredentialWriteProtectionError';
+  for (const path of [
+    'deviceId',
+    'keyId',
+    'algorithm',
+    'publicKey',
+    'fingerprint',
+    'activatedAt',
+    'expiresAt',
+  ]) {
+    assert.equal(DeviceCredentialModel.schema.path(path).options.immutable, true, path);
+  }
+
+  const filter = { _id: new Types.ObjectId() };
+  const baseCred = {
+    deviceId: new Types.ObjectId(),
+    keyId: `dk_${'B'.repeat(22)}`,
+    algorithm: 'Ed25519' as const,
+    publicKey:
+      '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=\n-----END PUBLIC KEY-----\n',
+    fingerprint,
+    status: 'ACTIVE' as const,
+    activatedAt: new Date('2026-05-01T00:00:00.000Z'),
+    expiresAt: null,
+    revokedAt: null,
+    revocationId: null,
+  };
+
+  const rejected: Array<[string, () => Promise<unknown>]> = [
+    [
+      'pipeline',
+      () =>
+        DeviceCredentialModel.updateOne(filter, [{ $set: { status: 'REVOKED' } }], {
+          updatePipeline: true,
+        }).exec(),
+    ],
+    [
+      'upsert',
+      () =>
+        DeviceCredentialModel.updateOne(
+          filter,
+          { $currentDate: { updatedAt: true } },
+          { upsert: true },
+        ).exec(),
+    ],
+    [
+      'overwriteImmutable',
+      () =>
+        DeviceCredentialModel.updateOne(
+          filter,
+          { $currentDate: { updatedAt: true } },
+          { overwriteImmutable: true },
+        ).exec(),
+    ],
+    [
+      'reactivate REVOKED',
+      () =>
+        DeviceCredentialModel.updateOne(filter, {
+          $set: { status: 'ACTIVE', revokedAt: null, revocationId: null },
+        }).exec(),
+    ],
+    [
+      'partial revocation without revocationId',
+      () =>
+        DeviceCredentialModel.updateOne(filter, {
+          $set: { status: 'REVOKED', revokedAt: new Date() },
+        }).exec(),
+    ],
+    [
+      'multi-document revocation sharing revocationId',
+      () =>
+        DeviceCredentialModel.updateMany(filter, {
+          $set: { status: 'REVOKED', revokedAt: new Date(), revocationId: new Types.ObjectId() },
+        }).exec(),
+    ],
+    [
+      'mutate publicKey',
+      () => DeviceCredentialModel.updateOne(filter, { $set: { publicKey: 'forged' } }).exec(),
+    ],
+    ['replaceOne', () => DeviceCredentialModel.replaceOne(filter, baseCred).exec()],
+    ['findOneAndReplace', () => DeviceCredentialModel.findOneAndReplace(filter, baseCred).exec()],
+    ['bulkWrite', () => DeviceCredentialModel.bulkWrite([{ deleteOne: { filter } }])],
+    ['insertMany', () => DeviceCredentialModel.insertMany([baseCred])],
+    ['deleteOne', () => DeviceCredentialModel.deleteOne(filter).exec()],
+    ['deleteMany', () => DeviceCredentialModel.deleteMany({}).exec()],
+    ['findOneAndDelete', () => DeviceCredentialModel.findOneAndDelete(filter).exec()],
+    ['findByIdAndDelete', () => DeviceCredentialModel.findByIdAndDelete(filter._id).exec()],
+    [
+      'document deleteOne',
+      () => DeviceCredentialModel.hydrate({ _id: filter._id, ...baseCred }).deleteOne(),
+    ],
+    [
+      'existing save modification',
+      () => {
+        const hydrated = DeviceCredentialModel.hydrate({ _id: filter._id, ...baseCred });
+        hydrated.set('status', 'REVOKED');
+        return hydrated.save({ validateBeforeSave: false });
+      },
+    ],
+  ];
+
+  for (const [label, fields] of [
+    [
+      'REVOKED on insert',
+      { status: 'REVOKED', revokedAt: new Date(), revocationId: new Types.ObjectId() },
+    ],
+    ['ACTIVE carrying revokedAt', { revokedAt: new Date() }],
+    ['ACTIVE carrying revocationId', { revocationId: new Types.ObjectId() }],
+    ['bad keyId', { keyId: 'bad' }],
+    ['bad fingerprint', { fingerprint: 'bad' }],
+    ['expiresAt before activatedAt', { expiresAt: new Date('2026-04-01T00:00:00.000Z') }],
+  ] as Array<[string, Record<string, unknown>]>) {
+    rejected.push([
+      `unvalidated credential insert: ${label}`,
+      () =>
+        new DeviceCredentialModel({ ...baseCred, ...fields }).save({ validateBeforeSave: false }),
+    ]);
+  }
+
+  for (const [label, run] of rejected) {
+    await assert.rejects(run, isCredGuardError, label);
+  }
+});
+
+test('rotation challenge and idempotency models enforce exact indexes, TTL and append-only receipts', () => {
+  const rotIndexes = DeviceRotationChallengeModel.schema.indexes().map(([key, opt]) => ({
+    name: opt.name,
+    key,
+    unique: opt.unique === true,
+    ttl: opt.expireAfterSeconds,
+  }));
+  assert.deepEqual(rotIndexes, [
+    {
+      name: 'rotation_challenge_hash_unique',
+      key: { challengeHash: 1 },
+      unique: true,
+      ttl: undefined,
+    },
+    { name: 'rotation_challenge_device_idx', key: { deviceId: 1 }, unique: false, ttl: undefined },
+    { name: 'rotation_challenge_expires_ttl', key: { expiresAt: 1 }, unique: false, ttl: 0 },
+  ]);
+
+  const idemIndexes = DeviceIdempotencyRecordModel.schema.indexes().map(([key, opt]) => ({
+    name: opt.name,
+    key,
+    unique: opt.unique === true,
+    ttl: opt.expireAfterSeconds,
+  }));
+  assert.deepEqual(idemIndexes, [
+    {
+      name: 'device_idempotency_key_unique',
+      key: { environment: 1, sender: 1, actorUserId: 1, idempotencyKey: 1 },
+      unique: true,
+      ttl: undefined,
+    },
+    { name: 'device_idempotency_expires_ttl', key: { expiresAt: 1 }, unique: false, ttl: 0 },
+  ]);
+
+  // Canonical requestHash is strictly independent of caller JSON property order
+  const h1 = computeCanonicalIdempotencyRequestHash({
+    operationId: 'deviceCredentialRotate',
+    vehicleId: '665000000000000000000022',
+    deviceId: '665000000000000000000011',
+    actorUserId: '665000000000000000000044',
+    actorMembershipId: '665000000000000000000066',
+    challengeId: '665000000000000000000077',
+    challenge: `${'A'.repeat(42)}A`,
+    newFingerprint: fingerprint,
+    previousSignature: `${'B'.repeat(85)}A`,
+    newSignature: `${'C'.repeat(85)}A`,
+  });
+  const h2 = computeCanonicalIdempotencyRequestHash({
+    newSignature: `${'C'.repeat(85)}A`,
+    previousSignature: `${'B'.repeat(85)}A`,
+    newFingerprint: fingerprint,
+    challenge: `${'A'.repeat(42)}A`,
+    challengeId: '665000000000000000000077',
+    actorMembershipId: '665000000000000000000066',
+    actorUserId: '665000000000000000000044',
+    deviceId: '665000000000000000000011',
+    vehicleId: '665000000000000000000022',
+    operationId: 'deviceCredentialRotate',
+  });
+  assert.equal(h1, h2);
+  assert.match(h1, /^sha256:[0-9a-f]{64}$/);
 });
 
 test('a usable credential is ACTIVE, consistent, already activated and unexpired', () => {

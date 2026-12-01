@@ -5,15 +5,27 @@ import { z } from 'zod';
 import {
   deviceDetailSchema,
   deviceRegistrationResponseSchema,
+  deviceRevocationHistoryItemSchema,
   internalDeviceChallengeResponseSchema,
   internalDeviceCollectionResponseSchema,
+  internalDeviceCompromiseResponseSchema,
+  internalDeviceCredentialRevokeResponseSchema,
+  internalDeviceCredentialRotateChallengeResponseSchema,
+  internalDeviceCredentialRotateResponseSchema,
   internalDeviceDetailResponseSchema,
+  internalDeviceRevocationCollectionResponseSchema,
+  type DeviceAdministrativeRevocationReason,
+  type DeviceCompromiseReceipt,
+  type DeviceCredentialRevocationReason,
+  type DeviceCredentialRevocationReceipt,
+  type DeviceCredentialRotationChallenge,
+  type DeviceCredentialRotationReceipt,
   type DeviceDetail,
   type DeviceLinkChallenge,
   type DeviceMetadata,
   type DeviceMetadataInput,
   type DeviceMetadataUpdateRequest,
-  type DeviceRevocationReason,
+  type DeviceRevocationHistoryItem,
   type DeviceStatus,
   type InternalDeviceRecord,
 } from '@pichu/contracts';
@@ -38,12 +50,16 @@ export type UpstreamDeviceErrorCode =
   | 'DEVICE_NOT_FOUND'
   | 'CREDENTIAL_NOT_FOUND'
   | 'DEVICE_ALREADY_REGISTERED'
+  | 'CREDENTIAL_ALREADY_REGISTERED'
   | 'DEVICE_REVOKED'
+  | 'DEVICE_COMPROMISED'
   | 'DEVICE_NOT_LINKABLE'
+  | 'DEVICE_NOT_ROTATABLE'
   | 'UNVERIFIABLE_ENROLLMENT_CONTEXT'
   | 'INVALID_CHALLENGE'
   | 'CREDENTIAL_UNAVAILABLE'
   | 'INVALID_REVOCATION_STATE'
+  | 'IDEMPOTENCY_KEY_CONFLICT'
   | 'INCONSISTENT_DEVICE_STATE';
 
 const upstreamErrorEnvelopeSchema = z.object({
@@ -57,12 +73,16 @@ const upstreamErrorEnvelopeSchema = z.object({
     'DEVICE_NOT_FOUND',
     'CREDENTIAL_NOT_FOUND',
     'DEVICE_ALREADY_REGISTERED',
+    'CREDENTIAL_ALREADY_REGISTERED',
     'DEVICE_REVOKED',
+    'DEVICE_COMPROMISED',
     'DEVICE_NOT_LINKABLE',
+    'DEVICE_NOT_ROTATABLE',
     'UNVERIFIABLE_ENROLLMENT_CONTEXT',
     'INVALID_CHALLENGE',
     'CREDENTIAL_UNAVAILABLE',
     'INVALID_REVOCATION_STATE',
+    'IDEMPOTENCY_KEY_CONFLICT',
     'INCONSISTENT_DEVICE_STATE',
     'DEVICE_DATABASE_UNAVAILABLE',
   ]),
@@ -107,6 +127,17 @@ export interface VerifiedDeviceSnapshot {
   readonly activeBinding: VerifiedExternalResourceBinding | null;
 }
 
+export interface VerifiedIdempotentMutationOutcome<TReceipt> {
+  readonly replayed: boolean;
+  /**
+   * Immutable audit receipt of the original confirmed mutation. NEVER represents live security
+   * state and NEVER produces a `VerifiedExternalResourceBinding`.
+   */
+  readonly receipt: TReceipt;
+  /** Independently fetched and coherence-validated live snapshot of the device. */
+  readonly currentSnapshot: VerifiedDeviceSnapshot;
+}
+
 /** Strips internal enrollment/audit context and validates the public `DeviceDetail` contract. */
 export function toPublicDeviceDetail(record: InternalDeviceRecord): DeviceDetail {
   const publicCandidate: DeviceDetail = {
@@ -119,6 +150,7 @@ export function toPublicDeviceDetail(record: InternalDeviceRecord): DeviceDetail
     connectivity: record.connectivity,
     metadata: record.metadata,
     linkedAt: record.linkedAt,
+    compromisedAt: record.compromisedAt,
     revokedAt: record.revokedAt,
     revocationReason: record.revocationReason,
     createdAt: record.createdAt,
@@ -136,10 +168,11 @@ function protocolError(message: string): DeviceUpstreamUnavailableError {
 }
 
 /**
- * Structural coherence of an upstream record. Credential expiry and usability are Device's
- * observation at its own clock and are never recomputed with Vehicle's clock; only combinations
- * that no consistent Device state can produce are rejected. Historical records stay valid:
- * ACTIVE without `linkedAt`, requester-less records, and USER-less (SERVICE/SYSTEM) revocations.
+ * Structural coherence of an upstream record (D-02 extended for `COMPROMISED`). Credential expiry
+ * and usability are Device's observation at its own clock and are never recomputed with Vehicle's
+ * clock; only combinations that no consistent Device state can produce are rejected. Historical
+ * records stay valid: ACTIVE without `linkedAt`, requester-less records, and USER-less
+ * (SERVICE/SYSTEM) revocations or compromises.
  */
 function assertCoherentDeviceRecord(record: InternalDeviceRecord): void {
   const { credential } = record;
@@ -157,6 +190,21 @@ function assertCoherentDeviceRecord(record: InternalDeviceRecord): void {
   }
   if (record.requestedByMembershipId !== null && record.requestedByUserId === null) {
     throw protocolError('Upstream enrollment membership lacks its requester');
+  }
+  if (
+    (record.status === 'PENDING' || record.status === 'ACTIVE') &&
+    (record.compromisedAt !== null || record.compromisedByUserId !== null)
+  ) {
+    throw protocolError('Compromise audit on a non-compromised upstream device');
+  }
+  if (record.compromisedAt === null && record.compromisedByUserId !== null) {
+    throw protocolError('Upstream compromise actor without compromisedAt');
+  }
+  if (
+    record.status === 'COMPROMISED' &&
+    (record.compromisedAt === null || record.operational || credential.status !== 'REVOKED')
+  ) {
+    throw protocolError('Incomplete compromise state from upstream Device');
   }
   if (
     record.status !== 'REVOKED' &&
@@ -313,6 +361,7 @@ export interface DeviceServiceClient {
     vehicleId: string;
     userId: string;
     membershipId: string;
+    expectedCredentialId: string;
   }): Promise<DeviceLinkChallenge>;
   completeLink(input: {
     deviceId: string;
@@ -327,8 +376,52 @@ export interface DeviceServiceClient {
     deviceId: string;
     vehicleId: string;
     userId: string;
-    reason: DeviceRevocationReason;
+    reason: DeviceAdministrativeRevocationReason;
   }): Promise<VerifiedDeviceSnapshot>;
+  revokeDeviceCredential(input: {
+    deviceId: string;
+    credentialId: string;
+    vehicleId: string;
+    userId: string;
+    membershipId: string;
+    reason: DeviceCredentialRevocationReason;
+    idempotencyKey: string;
+  }): Promise<VerifiedIdempotentMutationOutcome<DeviceCredentialRevocationReceipt>>;
+  createRotationChallenge(input: {
+    deviceId: string;
+    vehicleId: string;
+    userId: string;
+    membershipId: string;
+    expectedPreviousCredentialId: string;
+    expectedPreviousFingerprint: string;
+    newPublicKey: string;
+  }): Promise<DeviceCredentialRotationChallenge>;
+  completeCredentialRotation(input: {
+    deviceId: string;
+    vehicleId: string;
+    userId: string;
+    membershipId: string;
+    challengeId: string;
+    challenge: string;
+    newPublicKey: string;
+    previousSignature: string;
+    newSignature: string;
+    idempotencyKey: string;
+  }): Promise<VerifiedIdempotentMutationOutcome<DeviceCredentialRotationReceipt>>;
+  compromiseDevice(input: {
+    deviceId: string;
+    vehicleId: string;
+    userId: string;
+    membershipId: string;
+    idempotencyKey: string;
+  }): Promise<VerifiedIdempotentMutationOutcome<DeviceCompromiseReceipt>>;
+  listDeviceRevocationsBatch(input: {
+    deviceId: string;
+    vehicleId: string;
+    limit: number;
+    afterRevokedAt?: string;
+    afterId?: string;
+  }): Promise<{ items: DeviceRevocationHistoryItem[]; hasMore: boolean }>;
 }
 
 export function createDeviceServiceClient(
@@ -340,6 +433,7 @@ export function createDeviceServiceClient(
     method: 'GET' | 'POST' | 'PATCH',
     path: string,
     payload?: unknown,
+    idempotencyKey?: string,
   ): Promise<HttpsJsonResponse> {
     const body = payload === undefined ? undefined : Buffer.from(JSON.stringify(payload));
     try {
@@ -349,6 +443,7 @@ export function createDeviceServiceClient(
         method,
         path,
         ...(body ? { body } : {}),
+        ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
       });
     } catch (error) {
       if (error instanceof OutboundDeadlineExceededError) {
@@ -472,7 +567,8 @@ export function createDeviceServiceClient(
         !parsed.success ||
         parsed.data.data.deviceId !== input.deviceId ||
         parsed.data.data.vehicleId !== input.vehicleId ||
-        parsed.data.data.requestedByUserId !== input.userId
+        parsed.data.data.requestedByUserId !== input.userId ||
+        parsed.data.data.credentialId !== input.expectedCredentialId
       ) {
         throw new DeviceUpstreamUnavailableError(
           'Invalid challenge response from Device',
@@ -531,6 +627,241 @@ export function createDeviceServiceClient(
         expectedVehicleId: input.vehicleId,
         expectedStatuses: ['REVOKED'],
       });
+    },
+
+    async revokeDeviceCredential(input) {
+      const response = await callDevice(
+        'POST',
+        `/internal/devices/${input.deviceId}/credentials/${input.credentialId}/revoke`,
+        {
+          vehicleId: input.vehicleId,
+          userId: input.userId,
+          membershipId: input.membershipId,
+          reason: input.reason,
+        },
+        input.idempotencyKey,
+      );
+      if (response.status !== 200) throwForNon2xx(response);
+      const parsed = internalDeviceCredentialRevokeResponseSchema.safeParse(response.body);
+      if (!parsed.success) {
+        throw protocolError('Invalid credential revocation response from Device');
+      }
+      const { replayed, receipt, currentDevice } = parsed.data;
+      if (
+        receipt.operation !== 'CREDENTIAL_REVOCATION' ||
+        receipt.deviceId !== input.deviceId ||
+        receipt.vehicleId !== input.vehicleId ||
+        receipt.credentialId !== input.credentialId ||
+        receipt.status !== 'REVOKED' ||
+        (!replayed &&
+          receipt.created &&
+          (receipt.reason !== input.reason || receipt.revocationTargetType !== 'CREDENTIAL'))
+      ) {
+        throw protocolError('Upstream credential revocation receipt mismatch');
+      }
+      const currentSnapshot = buildVerifiedSnapshot(currentDevice, {
+        expectedDeviceId: input.deviceId,
+        expectedVehicleId: input.vehicleId,
+      });
+      if (
+        currentSnapshot.record.credential.credentialId === receipt.credentialId &&
+        (currentSnapshot.record.credential.status !== 'REVOKED' ||
+          currentSnapshot.record.operational ||
+          currentSnapshot.activeBinding !== null)
+      ) {
+        throw protocolError('Revoked target credential still reported as active upstream');
+      }
+      return Object.freeze({
+        replayed,
+        receipt: Object.freeze({ ...receipt }),
+        currentSnapshot,
+      });
+    },
+
+    async createRotationChallenge(input) {
+      const response = await callDevice(
+        'POST',
+        `/internal/devices/${input.deviceId}/credentials/rotate/challenge`,
+        {
+          vehicleId: input.vehicleId,
+          userId: input.userId,
+          membershipId: input.membershipId,
+          expectedPreviousCredentialId: input.expectedPreviousCredentialId,
+          newPublicKey: input.newPublicKey,
+        },
+      );
+      if (response.status !== 201) throwForNon2xx(response);
+      const parsed = internalDeviceCredentialRotateChallengeResponseSchema.safeParse(response.body);
+      const expectedNewFingerprint = submittedKeyFingerprint(input.newPublicKey);
+      if (
+        !parsed.success ||
+        expectedNewFingerprint === null ||
+        parsed.data.data.deviceId !== input.deviceId ||
+        parsed.data.data.vehicleId !== input.vehicleId ||
+        parsed.data.data.actorUserId !== input.userId ||
+        parsed.data.data.actorMembershipId !== input.membershipId ||
+        parsed.data.data.previousCredentialId !== input.expectedPreviousCredentialId ||
+        parsed.data.data.previousFingerprint !== input.expectedPreviousFingerprint ||
+        parsed.data.data.newFingerprint !== expectedNewFingerprint ||
+        parsed.data.data.previousFingerprint === parsed.data.data.newFingerprint
+      ) {
+        throw protocolError('Invalid credential rotation challenge response from Device');
+      }
+      return parsed.data.data;
+    },
+
+    async completeCredentialRotation(input) {
+      const response = await callDevice(
+        'POST',
+        `/internal/devices/${input.deviceId}/credentials/rotate`,
+        {
+          vehicleId: input.vehicleId,
+          userId: input.userId,
+          membershipId: input.membershipId,
+          challengeId: input.challengeId,
+          challenge: input.challenge,
+          newPublicKey: input.newPublicKey,
+          previousSignature: input.previousSignature,
+          newSignature: input.newSignature,
+        },
+        input.idempotencyKey,
+      );
+      if (response.status !== 200) throwForNon2xx(response);
+      const parsed = internalDeviceCredentialRotateResponseSchema.safeParse(response.body);
+      const expectedNewFingerprint = submittedKeyFingerprint(input.newPublicKey);
+      if (!parsed.success || expectedNewFingerprint === null) {
+        throw protocolError('Invalid credential rotation response from Device');
+      }
+      const { replayed, receipt, currentDevice } = parsed.data;
+      if (
+        receipt.operation !== 'CREDENTIAL_ROTATION' ||
+        receipt.deviceId !== input.deviceId ||
+        receipt.vehicleId !== input.vehicleId ||
+        receipt.revocationReason !== 'CREDENTIAL_ROTATED' ||
+        receipt.previousCredentialId === receipt.newCredentialId ||
+        receipt.previousFingerprint === receipt.newFingerprint ||
+        receipt.newFingerprint !== expectedNewFingerprint
+      ) {
+        throw protocolError('Upstream credential rotation receipt mismatch');
+      }
+      const currentSnapshot = buildVerifiedSnapshot(currentDevice, {
+        expectedDeviceId: input.deviceId,
+        expectedVehicleId: input.vehicleId,
+        expectedStatuses: replayed ? ['ACTIVE', 'COMPROMISED', 'REVOKED'] : ['ACTIVE'],
+      });
+      if (
+        !replayed &&
+        (currentSnapshot.record.status !== 'ACTIVE' ||
+          currentSnapshot.record.credential.credentialId !== receipt.newCredentialId ||
+          currentSnapshot.record.credential.keyId !== receipt.newKeyId ||
+          currentSnapshot.record.credential.fingerprint !== receipt.newFingerprint ||
+          currentSnapshot.record.credential.status !== 'ACTIVE' ||
+          currentSnapshot.record.credential.expiresAt !== null)
+      ) {
+        throw protocolError('Fresh rotation response does not match live active credential');
+      }
+      return Object.freeze({
+        replayed,
+        receipt: Object.freeze({ ...receipt }),
+        currentSnapshot,
+      });
+    },
+
+    async compromiseDevice(input) {
+      const response = await callDevice(
+        'POST',
+        `/internal/devices/${input.deviceId}/compromise`,
+        {
+          vehicleId: input.vehicleId,
+          userId: input.userId,
+          membershipId: input.membershipId,
+        },
+        input.idempotencyKey,
+      );
+      if (response.status !== 200) throwForNon2xx(response);
+      const parsed = internalDeviceCompromiseResponseSchema.safeParse(response.body);
+      if (!parsed.success) {
+        throw protocolError('Invalid device compromise response from Device');
+      }
+      const { replayed, receipt, currentDevice } = parsed.data;
+      if (
+        receipt.operation !== 'DEVICE_COMPROMISE' ||
+        receipt.deviceId !== input.deviceId ||
+        receipt.vehicleId !== input.vehicleId ||
+        (receipt.credentialRevocationId === null) !== (receipt.revokedCredentialId === null)
+      ) {
+        throw protocolError('Upstream device compromise receipt mismatch');
+      }
+      const currentSnapshot = buildVerifiedSnapshot(currentDevice, {
+        expectedDeviceId: input.deviceId,
+        expectedVehicleId: input.vehicleId,
+        expectedStatuses: replayed ? ['COMPROMISED', 'REVOKED'] : ['COMPROMISED'],
+      });
+      if (
+        currentSnapshot.record.compromisedAt === null ||
+        currentSnapshot.record.operational ||
+        currentSnapshot.activeBinding !== null
+      ) {
+        throw protocolError('Compromised device snapshot lacks compromise invariants');
+      }
+      return Object.freeze({
+        replayed,
+        receipt: Object.freeze({ ...receipt }),
+        currentSnapshot,
+      });
+    },
+
+    async listDeviceRevocationsBatch(input) {
+      const search = new URLSearchParams({
+        vehicleId: input.vehicleId,
+        limit: String(input.limit),
+      });
+      if (input.afterRevokedAt !== undefined && input.afterId !== undefined) {
+        search.set('afterRevokedAt', input.afterRevokedAt);
+        search.set('afterId', input.afterId);
+      }
+      const response = await callDevice(
+        'GET',
+        `/internal/devices/${input.deviceId}/revocations?${search.toString()}`,
+      );
+      if (response.status !== 200) throwForNon2xx(response);
+      const parsed = internalDeviceRevocationCollectionResponseSchema.safeParse(response.body);
+      if (
+        !parsed.success ||
+        parsed.data.revocations.length > input.limit ||
+        (parsed.data.revocations.length === 0 && parsed.data.hasMore) ||
+        new Set(parsed.data.revocations.map((item) => item.revocationId)).size !==
+          parsed.data.revocations.length
+      ) {
+        throw protocolError('Invalid revocation history response from Device');
+      }
+      const items: DeviceRevocationHistoryItem[] = parsed.data.revocations.map((record) => {
+        if (
+          record.deviceId !== input.deviceId ||
+          (record.vehicleId !== null && record.vehicleId !== input.vehicleId) ||
+          (record.targetType === 'CREDENTIAL') !==
+            (record.credentialId !== null && record.fingerprint !== null)
+        ) {
+          throw protocolError('Inconsistent revocation history item from Device');
+        }
+        const publicItem = deviceRevocationHistoryItemSchema.safeParse({
+          revocationId: record.revocationId,
+          targetType: record.targetType,
+          deviceId: record.deviceId,
+          vehicleId: record.vehicleId,
+          credentialId: record.credentialId,
+          fingerprint: record.fingerprint,
+          reason: record.reason,
+          actorType: record.actorType,
+          revokedAt: record.revokedAt,
+          createdAt: record.createdAt,
+        });
+        if (!publicItem.success) {
+          throw protocolError('Invalid public revocation history projection');
+        }
+        return publicItem.data;
+      });
+      return { items, hasMore: parsed.data.hasMore };
     },
   };
 }

@@ -1,11 +1,11 @@
 import { Types, type ClientSession } from 'mongoose';
 import {
+  DEVICE_ADMINISTRATIVE_REVOCATION_REASONS,
   DEVICE_METADATA_FIELDS,
-  DEVICE_REVOCATION_REASONS,
   internalDeviceRecordSchema,
+  type DeviceAdministrativeRevocationReason,
   type DeviceCredentialEffectiveStatus,
   type DeviceMetadata,
-  type DeviceRevocationReason,
   type InternalDeviceRecord,
 } from '@pichu/contracts';
 import { runInDeviceTransaction } from '../database/transaction.js';
@@ -15,14 +15,24 @@ import {
   type DeviceCredential,
 } from '../models/device-credential.model.js';
 import { DeviceRevocationModel, type DeviceRevocation } from '../models/device-revocation.model.js';
-import { DEVICE_STATUSES, DeviceModel, type Device } from '../models/device.model.js';
-import { DeviceServiceError } from './device-errors.js';
+import {
+  DEVICE_STATUSES,
+  DeviceModel,
+  type Device,
+  type DeviceStatus,
+} from '../models/device.model.js';
+import { DeviceServiceError, resolveAttemptNow, type DeviceClockOptions } from './device-errors.js';
 
 const OBJECT_ID_PATTERN = /^[a-f0-9]{24}$/;
 
-export type PersistedDeviceDoc = Omit<Device, 'metadata' | 'requestedByMembershipId'> & {
+export type PersistedDeviceDoc = Omit<
+  Device,
+  'metadata' | 'requestedByMembershipId' | 'compromisedAt' | 'compromisedByUserId'
+> & {
   _id: Types.ObjectId;
   requestedByMembershipId?: Types.ObjectId | null;
+  compromisedAt?: Date | null;
+  compromisedByUserId?: Types.ObjectId | null;
   metadata?: Partial<Record<keyof DeviceMetadata, string | null>> | null;
 };
 
@@ -45,9 +55,12 @@ export function normalizePersistedMetadata(
   return result as DeviceMetadata;
 }
 
-function isKnownRevocationReason(value: unknown): value is DeviceRevocationReason {
+function isKnownAdministrativeRevocationReason(
+  value: unknown,
+): value is DeviceAdministrativeRevocationReason {
   return (
-    typeof value === 'string' && (DEVICE_REVOCATION_REASONS as readonly string[]).includes(value)
+    typeof value === 'string' &&
+    (DEVICE_ADMINISTRATIVE_REVOCATION_REASONS as readonly string[]).includes(value)
   );
 }
 
@@ -76,6 +89,7 @@ export function assembleInternalDeviceRecord(
   credentials: readonly PersistedCredentialDoc[],
   deviceRevocation: PersistedRevocationDoc | null,
   now: Date,
+  allDeviceRevocations?: readonly PersistedRevocationDoc[],
 ): InternalDeviceRecord {
   if (!(DEVICE_STATUSES as readonly string[]).includes(device.status)) {
     throw inconsistent('Unknown device status');
@@ -87,24 +101,41 @@ export function assembleInternalDeviceRecord(
     throw inconsistent('Device lacks valid timestamps');
   }
 
+  const compromisedAt = device.compromisedAt ?? null;
+  const compromisedByUserId = device.compromisedByUserId ?? null;
+
   if (device.status === 'PENDING') {
     if (
       device.linkedByUserId !== null ||
       device.linkedAt !== null ||
+      compromisedAt !== null ||
+      compromisedByUserId !== null ||
       device.revokedAt !== null ||
       device.revocationId !== null ||
       deviceRevocation !== null
     ) {
-      throw inconsistent('PENDING device carries link or revocation state');
+      throw inconsistent('PENDING device carries link, compromise or revocation state');
     }
   } else if (device.status === 'ACTIVE') {
     if (
       device.linkedByUserId === null ||
+      compromisedAt !== null ||
+      compromisedByUserId !== null ||
       device.revokedAt !== null ||
       device.revocationId !== null ||
       deviceRevocation !== null
     ) {
-      throw inconsistent('ACTIVE device lacks link actor or carries revocation state');
+      throw inconsistent('ACTIVE device lacks link actor or carries compromise/revocation state');
+    }
+  } else if (device.status === 'COMPROMISED') {
+    if (
+      !(compromisedAt instanceof Date) ||
+      Number.isNaN(compromisedAt.getTime()) ||
+      device.revokedAt !== null ||
+      device.revocationId !== null ||
+      deviceRevocation !== null
+    ) {
+      throw inconsistent('COMPROMISED device lacks compromisedAt or carries terminal revocation');
     }
   } else if (device.status === 'REVOKED') {
     if (
@@ -114,7 +145,8 @@ export function assembleInternalDeviceRecord(
       !deviceRevocation._id.equals(device.revocationId) ||
       deviceRevocation.targetType !== 'DEVICE' ||
       !deviceRevocation.deviceId.equals(device._id) ||
-      !isKnownRevocationReason(deviceRevocation.reason)
+      !isKnownAdministrativeRevocationReason(deviceRevocation.reason) ||
+      (compromisedByUserId !== null && !(compromisedAt instanceof Date))
     ) {
       throw inconsistent('REVOKED device lacks coherent DeviceRevocation record');
     }
@@ -122,6 +154,57 @@ export function assembleInternalDeviceRecord(
 
   if (credentials.length === 0) {
     throw inconsistent('Device has no credentials');
+  }
+
+  const seenRevocationIds = new Set<string>();
+  const credIds = new Set(credentials.map((cred) => String(cred._id)));
+  const activeCredIds = new Set(
+    credentials.filter((cred) => cred.status === 'ACTIVE').map((cred) => String(cred._id)),
+  );
+  const revocationById =
+    allDeviceRevocations !== undefined
+      ? new Map(allDeviceRevocations.map((rev) => [String(rev._id), rev]))
+      : null;
+
+  if (allDeviceRevocations !== undefined) {
+    let deviceTargetCount = 0;
+    const seenCredentialRevTargets = new Set<string>();
+    for (const rev of allDeviceRevocations) {
+      if (!rev.deviceId.equals(device._id)) {
+        throw inconsistent('Revocation record references a different deviceId');
+      }
+      if (rev.targetType === 'DEVICE') {
+        deviceTargetCount += 1;
+        if (
+          rev.credentialId !== null ||
+          device.status !== 'REVOKED' ||
+          device.revocationId === null ||
+          !device.revocationId.equals(rev._id)
+        ) {
+          throw inconsistent('DEVICE revocation record is orphaned or mismatched');
+        }
+      } else if (rev.targetType === 'CREDENTIAL') {
+        if (rev.credentialId === null) {
+          throw inconsistent('CREDENTIAL revocation record lacks credentialId');
+        }
+        const targetKey = String(rev.credentialId);
+        if (
+          seenCredentialRevTargets.has(targetKey) ||
+          !credIds.has(targetKey) ||
+          activeCredIds.has(targetKey)
+        ) {
+          throw inconsistent(
+            'CREDENTIAL revocation record is duplicated, orphaned, or targets an ACTIVE credential',
+          );
+        }
+        seenCredentialRevTargets.add(targetKey);
+      } else {
+        throw inconsistent('Unknown revocation targetType');
+      }
+    }
+    if (deviceTargetCount > 1) {
+      throw inconsistent('Multiple DEVICE revocation records found for device');
+    }
   }
 
   for (const cred of credentials) {
@@ -134,14 +217,47 @@ export function assembleInternalDeviceRecord(
     if (cred.status === 'REVOKED' && (cred.revokedAt === null || cred.revocationId === null)) {
       throw inconsistent('REVOKED credential lacks revocation fields');
     }
+    if (cred.revocationId !== null) {
+      const revKey = String(cred.revocationId);
+      if (seenRevocationIds.has(revKey)) {
+        throw inconsistent('Multiple credentials share the same revocationId');
+      }
+      seenRevocationIds.add(revKey);
+
+      if (revocationById !== null) {
+        const linkedRev = revocationById.get(revKey);
+        if (!linkedRev || !linkedRev.deviceId.equals(device._id)) {
+          throw inconsistent('REVOKED credential references missing or foreign revocation record');
+        }
+        if (linkedRev.targetType === 'CREDENTIAL') {
+          if (linkedRev.credentialId === null || !linkedRev.credentialId.equals(cred._id)) {
+            throw inconsistent('REVOKED credential references mismatched credentialId');
+          }
+        } else if (linkedRev.targetType === 'DEVICE') {
+          if (
+            linkedRev.credentialId !== null ||
+            device.status !== 'REVOKED' ||
+            device.revocationId === null ||
+            !device.revocationId.equals(linkedRev._id)
+          ) {
+            throw inconsistent('REVOKED credential references unlinked DEVICE revocation');
+          }
+        } else {
+          throw inconsistent('REVOKED credential references unknown revocation targetType');
+        }
+      }
+    }
   }
 
   const activeCredentials = credentials.filter((cred) => cred.status === 'ACTIVE');
   if (activeCredentials.length > 1) {
     throw inconsistent('Device has multiple ACTIVE credentials');
   }
-  if (device.status === 'REVOKED' && activeCredentials.length > 0) {
-    throw inconsistent('REVOKED device still holds an ACTIVE credential');
+  if (
+    (device.status === 'COMPROMISED' || device.status === 'REVOKED') &&
+    activeCredentials.length > 0
+  ) {
+    throw inconsistent(`${device.status} device still holds an ACTIVE credential`);
   }
 
   let selected: PersistedCredentialDoc;
@@ -199,15 +315,17 @@ export function assembleInternalDeviceRecord(
     createdAt: device.createdAt.toISOString(),
     updatedAt: device.updatedAt.toISOString(),
     linkedAt: device.linkedAt ? device.linkedAt.toISOString() : null,
+    compromisedAt: compromisedAt ? compromisedAt.toISOString() : null,
     revokedAt: device.revokedAt ? device.revokedAt.toISOString() : null,
     revocationReason:
       device.status === 'REVOKED' && deviceRevocation
-        ? (deviceRevocation.reason as DeviceRevocationReason)
+        ? (deviceRevocation.reason as DeviceAdministrativeRevocationReason)
         : null,
     requestedByUserId: device.requestedByUserId ? String(device.requestedByUserId) : null,
     requestedByMembershipId: device.requestedByMembershipId
       ? String(device.requestedByMembershipId)
       : null,
+    compromisedByUserId: compromisedByUserId ? String(compromisedByUserId) : null,
     revokedByUserId,
   };
 
@@ -225,29 +343,30 @@ export async function loadInternalDeviceInSession(
 ): Promise<InternalDeviceRecord | null> {
   const device = await DeviceModel.findById(deviceId).session(session).lean<PersistedDeviceDoc>();
   if (!device) return null;
-  const [credentials, revocation] = await Promise.all([
+  const [credentials, revocations] = await Promise.all([
     DeviceCredentialModel.find({ deviceId }).session(session).lean<PersistedCredentialDoc[]>(),
-    DeviceRevocationModel.findOne({ targetType: 'DEVICE', deviceId })
-      .session(session)
-      .lean<PersistedRevocationDoc>(),
+    DeviceRevocationModel.find({ deviceId }).session(session).lean<PersistedRevocationDoc[]>(),
   ]);
-  return assembleInternalDeviceRecord(device, credentials, revocation ?? null, now);
+  const deviceRevocation = revocations.find((rev) => rev.targetType === 'DEVICE') ?? null;
+  return assembleInternalDeviceRecord(device, credentials, deviceRevocation, now, revocations);
 }
 
 export async function getInternalDeviceById(
   deviceId: string,
-  options: { now?: Date } = {},
+  options: DeviceClockOptions = {},
 ): Promise<InternalDeviceRecord | null> {
   if (!OBJECT_ID_PATTERN.test(deviceId)) return null;
   const id = new Types.ObjectId(deviceId);
-  const now = options.now ?? new Date();
-  return runInDeviceTransaction((session) => loadInternalDeviceInSession(id, session, now));
+  return runInDeviceTransaction((session) => {
+    const now = resolveAttemptNow(options);
+    return loadInternalDeviceInSession(id, session, now);
+  });
 }
 
 export interface ListInternalVehicleDevicesInput {
   vehicleId: string;
   limit: number;
-  status?: 'PENDING' | 'ACTIVE' | 'REVOKED';
+  status?: DeviceStatus;
   afterCreatedAt?: string;
   afterId?: string;
 }
@@ -258,14 +377,13 @@ export interface ListInternalVehicleDevicesInput {
  */
 export async function listInternalVehicleDevices(
   input: ListInternalVehicleDevicesInput,
-  options: { now?: Date } = {},
+  options: DeviceClockOptions = {},
 ): Promise<{ devices: InternalDeviceRecord[]; hasMore: boolean }> {
   if (!OBJECT_ID_PATTERN.test(input.vehicleId)) {
     return { devices: [], hasMore: false };
   }
   const vehicleId = new Types.ObjectId(input.vehicleId);
   const limit = Math.min(Math.max(Math.trunc(input.limit), 1), 100);
-  const now = options.now ?? new Date();
 
   const filter: Record<string, unknown> = { vehicleId };
   if (input.status !== undefined) {
@@ -281,6 +399,7 @@ export async function listInternalVehicleDevices(
   }
 
   return runInDeviceTransaction(async (session) => {
+    const now = resolveAttemptNow(options);
     const rows = await DeviceModel.find(filter)
       .sort({ createdAt: 1, _id: 1 })
       .limit(limit + 1)
@@ -298,7 +417,7 @@ export async function listInternalVehicleDevices(
       DeviceCredentialModel.find({ deviceId: { $in: ids } })
         .session(session)
         .lean<PersistedCredentialDoc[]>(),
-      DeviceRevocationModel.find({ targetType: 'DEVICE', deviceId: { $in: ids } })
+      DeviceRevocationModel.find({ deviceId: { $in: ids } })
         .session(session)
         .lean<PersistedRevocationDoc[]>(),
     ]);
@@ -310,19 +429,26 @@ export async function listInternalVehicleDevices(
       if (list) list.push(cred);
       else credsByDevice.set(key, [cred]);
     }
-    const revByDevice = new Map<string, PersistedRevocationDoc>();
+    const revsByDevice = new Map<string, PersistedRevocationDoc[]>();
     for (const rev of allRevocations) {
-      revByDevice.set(String(rev.deviceId), rev);
+      const key = String(rev.deviceId);
+      const list = revsByDevice.get(key);
+      if (list) list.push(rev);
+      else revsByDevice.set(key, [rev]);
     }
 
-    const devices = pageRows.map((row) =>
-      assembleInternalDeviceRecord(
+    const devices = pageRows.map((row) => {
+      const key = String(row._id);
+      const deviceRevs = revsByDevice.get(key) ?? [];
+      const deviceRev = deviceRevs.find((rev) => rev.targetType === 'DEVICE') ?? null;
+      return assembleInternalDeviceRecord(
         row,
-        credsByDevice.get(String(row._id)) ?? [],
-        revByDevice.get(String(row._id)) ?? null,
+        credsByDevice.get(key) ?? [],
+        deviceRev,
         now,
-      ),
-    );
+        deviceRevs,
+      );
+    });
     return { devices, hasMore };
   });
 }

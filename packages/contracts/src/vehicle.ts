@@ -5,7 +5,14 @@ import {
   paginationQuerySchema,
   requestIdSchema,
 } from './common.js';
-import { deviceDetailSchema, deviceLinkChallengeSchema } from './device.js';
+import {
+  deviceCompromiseReceiptSchema,
+  deviceCredentialRevocationReceiptSchema,
+  deviceCredentialRotationChallengeSchema,
+  deviceCredentialRotationReceiptSchema,
+  deviceDetailSchema,
+  deviceLinkChallengeSchema,
+} from './device.js';
 
 function containsControlCharacter(value: string): boolean {
   return [...value].some((character) => {
@@ -545,3 +552,63 @@ export const vehicleDeviceRevokeResponseSchema = z.strictObject({
   requestId: requestIdSchema,
 });
 export type VehicleDeviceRevokeResponse = z.infer<typeof vehicleDeviceRevokeResponseSchema>;
+
+/**
+ * Vehicle's public response after individual credential revocation (or idempotent replay).
+ * Separates the immutable `receipt` of the target credential from `currentDevice`.
+ */
+export const vehicleDeviceCredentialRevokeResponseSchema = z.strictObject({
+  deviceId: objectIdSchema,
+  credentialId: objectIdSchema,
+  replayed: z.boolean(),
+  receipt: deviceCredentialRevocationReceiptSchema,
+  currentDevice: deviceDetailSchema,
+  message: z.string(),
+  requestId: requestIdSchema,
+});
+export type VehicleDeviceCredentialRevokeResponse = z.infer<
+  typeof vehicleDeviceCredentialRevokeResponseSchema
+>;
+
+/** Vehicle's public response after issuing a single-use credential rotation challenge. */
+export const vehicleDeviceCredentialRotateChallengeResponseSchema = z.strictObject({
+  challengeId: objectIdSchema,
+  status: z.literal('ACTIVE'),
+  message: z.string(),
+  data: deviceCredentialRotationChallengeSchema,
+  requestId: requestIdSchema,
+});
+export type VehicleDeviceCredentialRotateChallengeResponse = z.infer<
+  typeof vehicleDeviceCredentialRotateChallengeResponseSchema
+>;
+
+/**
+ * Vehicle's public response after confirming credential rotation (or idempotent replay).
+ * `currentDevice` reflects live coherent state (`ACTIVE`, `COMPROMISED`, or `REVOKED`), never a
+ * frozen historical snapshot; `receipt` carries the immutable outcome of this specific rotation.
+ */
+export const vehicleDeviceCredentialRotateResponseSchema = z.strictObject({
+  deviceId: objectIdSchema,
+  replayed: z.boolean(),
+  receipt: deviceCredentialRotationReceiptSchema,
+  currentDevice: deviceDetailSchema,
+  message: z.string(),
+  requestId: requestIdSchema,
+});
+export type VehicleDeviceCredentialRotateResponse = z.infer<
+  typeof vehicleDeviceCredentialRotateResponseSchema
+>;
+
+/**
+ * Vehicle's public response after declaring a device compromised (or idempotent replay).
+ * `currentDevice` reflects live coherent state (`COMPROMISED` or subsequently `REVOKED`).
+ */
+export const vehicleDeviceCompromiseResponseSchema = z.strictObject({
+  deviceId: objectIdSchema,
+  replayed: z.boolean(),
+  receipt: deviceCompromiseReceiptSchema,
+  currentDevice: deviceDetailSchema,
+  message: z.string(),
+  requestId: requestIdSchema,
+});
+export type VehicleDeviceCompromiseResponse = z.infer<typeof vehicleDeviceCompromiseResponseSchema>;

@@ -14,6 +14,7 @@ import {
   CANONICAL_CHALLENGE_NONCE_PATTERN,
   verifyDeviceSignature,
 } from '../security/device-public-key.js';
+import { resolveAttemptNow, type DeviceClockOptions } from './device-errors.js';
 import { loadInternalDeviceInSession } from './device-query.service.js';
 
 export const DEVICE_LINK_CHALLENGE_TTL_MS = 5 * 60_000;
@@ -56,10 +57,10 @@ class DeviceChallengeAbort extends Error {
  * Issues a single-use challenge bound to the device, its expected vehicle, its usable credential,
  * the original requester, and the original Vehicle membership ID.
  *
- * Concurrency guarantee: touches the parent `Device` document inside the `snapshot` transaction
- * before invalidating prior unused challenges and inserting the new one, forcing WiredTiger to
- * serialize concurrent challenge issuances (as well as concurrent link/revocation mutations) so at
- * most one unused challenge can remain active per device.
+ * Concurrency & retry guarantee: captures `now` inside each `snapshot` transaction attempt and
+ * touches the parent `Device` document before invalidating prior unused challenges and inserting
+ * the new one, forcing WiredTiger to serialize concurrent challenge issuances and lifecycle
+ * transitions while re-evaluating expiry on every retry.
  */
 export async function createDeviceChallenge(
   input: {
@@ -68,7 +69,7 @@ export async function createDeviceChallenge(
     requestedByUserId: string | Types.ObjectId;
     requestedByMembershipId: string | Types.ObjectId;
   },
-  options: { now?: Date } = {},
+  options: DeviceClockOptions = {},
 ): Promise<DeviceChallengeOutcome> {
   const deviceId = toObjectId(input.deviceId);
   const vehicleId = toObjectId(input.vehicleId);
@@ -77,16 +78,18 @@ export async function createDeviceChallenge(
   if (!deviceId || !vehicleId || !actor || !actorMembership) {
     return { ok: false, reason: 'DEVICE_NOT_FOUND' };
   }
-  const now = options.now ?? new Date();
 
   try {
     return await runInDeviceTransaction<DeviceChallengeOutcome>(async (session) => {
+      const now = resolveAttemptNow(options);
       const device = await DeviceModel.findById(deviceId).session(session);
       if (!device || !device.vehicleId?.equals(vehicleId)) {
         return { ok: false, reason: 'DEVICE_NOT_FOUND' };
       }
       if (
         device.status !== 'PENDING' ||
+        device.compromisedAt !== null ||
+        device.compromisedByUserId !== null ||
         device.revokedAt !== null ||
         device.revocationId !== null
       ) {
@@ -116,6 +119,8 @@ export async function createDeviceChallenge(
           _id: deviceId,
           vehicleId,
           status: 'PENDING',
+          compromisedAt: null,
+          compromisedByUserId: null,
           revokedAt: null,
           revocationId: null,
           requestedByUserId: actor,
@@ -205,7 +210,8 @@ class DeviceLinkAbort extends Error {
 /**
  * Verifies the device's Ed25519 signature over the canonical `pichu-device-link-v1` message
  * reconstructed exclusively from authoritative challenge state, then consumes the challenge and
- * activates the link in one transaction with conditional writes.
+ * activates the link in one transaction with conditional writes. Captures `now` inside each
+ * transaction attempt so a retry after transient conflict never reuses a pre-expiry timestamp.
  */
 export async function completeDeviceLink(
   input: {
@@ -217,7 +223,7 @@ export async function completeDeviceLink(
     actorUserId: string;
     actorMembershipId: string;
   },
-  options: { now?: Date } = {},
+  options: DeviceClockOptions = {},
 ): Promise<DeviceLinkResult> {
   const expectedDeviceId = toObjectId(input.deviceId);
   const expectedVehicleId = toObjectId(input.vehicleId);
@@ -237,16 +243,18 @@ export async function completeDeviceLink(
   if (!CANONICAL_SIGNATURE_PATTERN.test(input.signature)) {
     return { linked: false, reason: 'INVALID_PROOF' };
   }
-  const now = options.now ?? new Date();
 
   try {
     return await runInDeviceTransaction<DeviceLinkResult>(async (session) => {
+      const now = resolveAttemptNow(options);
       const device = await DeviceModel.findById(expectedDeviceId).session(session);
       if (!device || !device.vehicleId?.equals(expectedVehicleId)) {
         return { linked: false, reason: 'DEVICE_NOT_FOUND' };
       }
       if (
         device.status !== 'PENDING' ||
+        device.compromisedAt !== null ||
+        device.compromisedByUserId !== null ||
         device.revokedAt !== null ||
         device.revocationId !== null
       ) {
@@ -267,7 +275,6 @@ export async function completeDeviceLink(
         deviceId: expectedDeviceId,
         vehicleId: expectedVehicleId,
         challengeHash: hashChallenge(input.challenge),
-        usedAt: null,
         expiresAt: { $gt: now },
       }).session(session);
       if (!challenge) return { linked: false, reason: 'INVALID_CHALLENGE' };
@@ -287,6 +294,7 @@ export async function completeDeviceLink(
       if (!credential || !isCredentialUsable(credential, now)) {
         return { linked: false, reason: 'CREDENTIAL_UNAVAILABLE' };
       }
+      if (challenge.usedAt !== null) return { linked: false, reason: 'INVALID_CHALLENGE' };
 
       const canonicalMessage = buildDeviceLinkProofMessage({
         deviceId: String(challenge.deviceId),
@@ -324,6 +332,8 @@ export async function completeDeviceLink(
         {
           _id: challenge.deviceId,
           status: 'PENDING',
+          compromisedAt: null,
+          compromisedByUserId: null,
           revokedAt: null,
           revocationId: null,
           vehicleId: challenge.vehicleId,
