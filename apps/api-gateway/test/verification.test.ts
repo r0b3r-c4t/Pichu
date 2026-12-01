@@ -92,6 +92,7 @@ test('unverified accounts are blocked across Vehicle, invitation and Device rout
             createdAt: '2026-11-26T12:00:00.000Z',
             updatedAt: '2026-11-26T12:00:00.000Z',
             linkedAt: '2026-11-26T12:01:00.000Z',
+            compromisedAt: null,
             revokedAt: null,
             revocationReason: null,
             requestId: 'verification-request',

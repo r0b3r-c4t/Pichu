@@ -23,19 +23,30 @@ import { closeDatabase, connectDatabase } from '../../src/database/connection.js
 import {
   applyDeviceFoundationMigration,
   DeviceMigrationBlockedError,
+  inspectDeviceMigrationPostflight,
   inspectDeviceMigrationPreflight,
   recordDeviceMigrationIfNothingToMigrate,
 } from '../../src/database/migration.js';
-import { DeviceCredentialModel } from '../../src/models/device-credential.model.js';
+import {
+  DeviceCredentialModel,
+  DeviceCredentialWriteProtectionError,
+} from '../../src/models/device-credential.model.js';
+import { DeviceIdempotencyRecordModel } from '../../src/models/device-idempotency.model.js';
 import { DeviceLinkChallengeModel } from '../../src/models/device-link-challenge.model.js';
 import { DeviceRevocationModel } from '../../src/models/device-revocation.model.js';
+import { DeviceRotationChallengeModel } from '../../src/models/device-rotation-challenge.model.js';
 import { DeviceModel } from '../../src/models/device.model.js';
 import {
+  buildDeviceCredentialRotationProofMessage,
   buildDeviceLinkProofMessage,
   parseDevicePublicKey,
   type DeviceLinkProofMessageFields,
 } from '../../src/security/device-public-key.js';
 import { findEffectiveDeviceBinding } from '../../src/services/device-binding.service.js';
+import {
+  completeDeviceCredentialRotation,
+  createDeviceCredentialRotationChallenge,
+} from '../../src/services/device-credential-rotation.service.js';
 import { DeviceServiceError } from '../../src/services/device-errors.js';
 import {
   completeDeviceLink,
@@ -48,9 +59,12 @@ import {
 } from '../../src/services/device-query.service.js';
 import { registerDevice } from '../../src/services/device-registration.service.js';
 import {
+  compromiseDeviceWithIdempotency,
+  listInternalDeviceRevocations,
   revocationActorFromInternalPrincipal,
   revokeDevice,
   revokeDeviceCredential,
+  revokeDeviceCredentialWithIdempotency,
   systemRevocationActor,
   type RevocationActor,
 } from '../../src/services/device-revocation.service.js';
@@ -93,6 +107,8 @@ beforeEach(async () => {
     'device_credentials',
     'device_revocations',
     DeviceLinkChallengeModel.collection.name,
+    DeviceRotationChallengeModel.collection.name,
+    DeviceIdempotencyRecordModel.collection.name,
     DEVICE_MIGRATION_COLLECTION,
   ]) {
     await db().collection(name).deleteMany({});
@@ -1181,14 +1197,22 @@ test('REVOKED devices and credentials are terminal through every Mongoose write 
     0,
     'a link-shaped update never matches a REVOKED device',
   );
+  await assert.rejects(
+    DeviceCredentialModel.updateOne(
+      { _id: device.credentialId },
+      { $set: { status: 'ACTIVE', revokedAt: null, revocationId: null } },
+    ).exec(),
+    (error: unknown) => error instanceof DeviceCredentialWriteProtectionError,
+  );
   assert.equal(
     (
       await DeviceCredentialModel.updateOne(
         { _id: device.credentialId },
-        { $set: { status: 'ACTIVE', revokedAt: null, revocationId: null } },
+        { $set: { status: 'REVOKED', revokedAt: new Date(), revocationId: new Types.ObjectId() } },
       )
     ).matchedCount,
     0,
+    'a revocation-shaped update never overwrites a REVOKED credential',
   );
   assert.equal(
     (await DeviceModel.updateOne({ _id: device.deviceId }, { $set: { lastSeenAt: new Date() } }))
@@ -2826,4 +2850,1827 @@ test('upgrades a valid TKT-014 database non-destructively to TKT-015 indexes whi
   assert.equal(serviceRevocation.record?.status, 'REVOKED');
   assert.equal(serviceRevocation.record?.revokedByUserId, null);
   assert.equal(serviceRevocation.record?.requestedByMembershipId, null);
+});
+
+function signRotationProofs(params: {
+  previousPrivateKey: KeyObject;
+  newPrivateKey: KeyObject;
+  previousPem: string;
+  newPem: string;
+  deviceId: string;
+  vehicleId: string;
+  actorUserId: string;
+  actorMembershipId: string;
+  previousCredentialId: string;
+  challengeId: string;
+  challenge: string;
+}) {
+  const prevParsed = parseDevicePublicKey(params.previousPem);
+  const newParsed = parseDevicePublicKey(params.newPem);
+  const shared = {
+    deviceId: params.deviceId,
+    vehicleId: params.vehicleId,
+    actorUserId: params.actorUserId,
+    actorMembershipId: params.actorMembershipId,
+    previousCredentialId: params.previousCredentialId,
+    previousFingerprint: prevParsed.fingerprint,
+    newFingerprint: newParsed.fingerprint,
+    challengeId: params.challengeId,
+    challenge: params.challenge,
+  };
+  return {
+    previousSignature: sign(
+      null,
+      buildDeviceCredentialRotationProofMessage({
+        ...shared,
+        proofRole: 'continuity-previous-credential',
+      }),
+      params.previousPrivateKey,
+    ).toString('base64url'),
+    newSignature: sign(
+      null,
+      buildDeviceCredentialRotationProofMessage({
+        ...shared,
+        proofRole: 'possession-new-credential',
+      }),
+      params.newPrivateKey,
+    ).toString('base64url'),
+  };
+}
+
+let idemReqSeq = 0;
+function idempotentPrincipal(
+  operationId: string,
+  idempotencyKey: string,
+  sender: InternalPrincipal['sender'] = 'vehicle-service',
+): InternalPrincipal {
+  return Object.freeze({
+    environment: 'test',
+    sender,
+    audience: 'device-service',
+    keyId: 'k',
+    operationId,
+    requestId: `req-idem-${(idemReqSeq += 1)}`,
+    nonce: `nonce-idem-${idemReqSeq}`,
+    timestamp: Date.now(),
+    deadline: Date.now() + 5_000,
+    idempotencyKey,
+  });
+}
+
+test('TKT-017 MongoDB 8 partial unique index allows single-transaction rotation and rolls back cleanly on mid-transaction failure', async () => {
+  const serverBuild = await db().admin().command({ buildInfo: 1 });
+  assert.match(String(serverBuild.version), /^8\./, 'Integration suite must run on MongoDB 8');
+
+  const dev = await linkedDevice();
+  const deviceId = String(dev.deviceId);
+  const credAId = String(dev.credentialId);
+  const { input, key: keyA } = dev;
+  const keyB = keyPair();
+
+  const challenge1 = await createDeviceCredentialRotationChallenge({
+    deviceId,
+    vehicleId: input.vehicleId,
+    actorUserId: input.requestedByUserId,
+    actorMembershipId: input.requestedByMembershipId,
+    expectedPreviousCredentialId: credAId,
+    newPublicKey: keyB.pem,
+  });
+  const proofs1 = signRotationProofs({
+    previousPrivateKey: keyA.privateKey,
+    newPrivateKey: keyB.privateKey,
+    previousPem: keyA.pem,
+    newPem: keyB.pem,
+    deviceId,
+    vehicleId: input.vehicleId,
+    actorUserId: input.requestedByUserId,
+    actorMembershipId: input.requestedByMembershipId,
+    previousCredentialId: credAId,
+    challengeId: challenge1.challengeId,
+    challenge: challenge1.challenge,
+  });
+
+  // Force abort AFTER revoking credential A inside the snapshot transaction
+  await assert.rejects(
+    completeDeviceCredentialRotation(
+      {
+        principal: idempotentPrincipal('deviceCredentialRotate', 'idem-rollback-01'),
+        deviceId,
+        vehicleId: input.vehicleId,
+        actorUserId: input.requestedByUserId,
+        actorMembershipId: input.requestedByMembershipId,
+        challengeId: challenge1.challengeId,
+        challenge: challenge1.challenge,
+        newPublicKey: keyB.pem,
+        previousSignature: proofs1.previousSignature,
+        newSignature: proofs1.newSignature,
+      },
+      {
+        afterPreviousRevokedInTransaction: async () => {
+          throw new Error('simulated failure after revoking previous credential');
+        },
+      },
+    ),
+    /simulated failure after revoking previous credential/,
+  );
+
+  // Full atomic rollback: A remains ACTIVE, 0 revocations, 0 new credentials, 0 idempotency records, challenge unconsumed
+  const credAAfterRollback = await DeviceCredentialModel.findById(credAId).lean().exec();
+  assert.equal(credAAfterRollback?.status, 'ACTIVE');
+  assert.equal(credAAfterRollback?.revokedAt, null);
+  assert.equal(credAAfterRollback?.revocationId, null);
+  assert.equal(await DeviceCredentialModel.countDocuments({ deviceId }), 1);
+  assert.equal(await DeviceRevocationModel.countDocuments({ deviceId }), 0);
+  assert.equal(await DeviceIdempotencyRecordModel.countDocuments({}), 0);
+  const unconsumedChallenge = await DeviceRotationChallengeModel.findOne({ deviceId })
+    .lean()
+    .exec();
+  assert.equal(unconsumedChallenge?.usedAt, null);
+
+  // Now complete rotation A -> B in a single transaction using the exact same unconsumed challenge
+  const rotatedAB = await completeDeviceCredentialRotation({
+    principal: idempotentPrincipal('deviceCredentialRotate', 'idem-rotate-ab-01'),
+    deviceId,
+    vehicleId: input.vehicleId,
+    actorUserId: input.requestedByUserId,
+    actorMembershipId: input.requestedByMembershipId,
+    challengeId: challenge1.challengeId,
+    challenge: challenge1.challenge,
+    newPublicKey: keyB.pem,
+    previousSignature: proofs1.previousSignature,
+    newSignature: proofs1.newSignature,
+  });
+
+  assert.equal(rotatedAB.replayed, false);
+  assert.equal(rotatedAB.receipt.previousCredentialId, credAId);
+  assert.equal(rotatedAB.receipt.revocationReason, 'CREDENTIAL_ROTATED');
+  assert.equal(rotatedAB.currentDevice.status, 'ACTIVE');
+  assert.equal(rotatedAB.currentDevice.operational, true);
+  assert.equal(rotatedAB.currentDevice.credential?.credentialId, rotatedAB.receipt.newCredentialId);
+  assert.equal(rotatedAB.currentDevice.credential?.expiresAt, null);
+
+  const credAAfterCommit = await DeviceCredentialModel.findById(credAId).lean().exec();
+  const credBAfterCommit = await DeviceCredentialModel.findById(rotatedAB.receipt.newCredentialId)
+    .lean()
+    .exec();
+  assert.equal(credAAfterCommit?.status, 'REVOKED');
+  assert.equal(credBAfterCommit?.status, 'ACTIVE');
+  assert.equal(credBAfterCommit?.expiresAt, null);
+
+  const bindingB = await findEffectiveDeviceBinding(deviceId);
+  assert.equal(bindingB?.credentialId, rotatedAB.receipt.newCredentialId);
+
+  // Role-swapped signatures are rejected strictly
+  const keyC = keyPair();
+  const challengeBC = await createDeviceCredentialRotationChallenge({
+    deviceId,
+    vehicleId: input.vehicleId,
+    actorUserId: input.requestedByUserId,
+    actorMembershipId: input.requestedByMembershipId,
+    expectedPreviousCredentialId: rotatedAB.receipt.newCredentialId,
+    newPublicKey: keyC.pem,
+  });
+  const proofsBC = signRotationProofs({
+    previousPrivateKey: keyB.privateKey,
+    newPrivateKey: keyC.privateKey,
+    previousPem: keyB.pem,
+    newPem: keyC.pem,
+    deviceId,
+    vehicleId: input.vehicleId,
+    actorUserId: input.requestedByUserId,
+    actorMembershipId: input.requestedByMembershipId,
+    previousCredentialId: rotatedAB.receipt.newCredentialId,
+    challengeId: challengeBC.challengeId,
+    challenge: challengeBC.challenge,
+  });
+  await rejectsWithCode(
+    completeDeviceCredentialRotation({
+      principal: idempotentPrincipal('deviceCredentialRotate', 'idem-role-swap'),
+      deviceId,
+      vehicleId: input.vehicleId,
+      actorUserId: input.requestedByUserId,
+      actorMembershipId: input.requestedByMembershipId,
+      challengeId: challengeBC.challengeId,
+      challenge: challengeBC.challenge,
+      newPublicKey: keyC.pem,
+      previousSignature: proofsBC.newSignature,
+      newSignature: proofsBC.previousSignature,
+    }),
+    'INVALID_PROOF',
+  );
+});
+
+test('TKT-017 transactional clock refresh rejects challenges that expire during a retry on both link and rotation', async () => {
+  // 1. Enrollment link challenge expiry across transactional retry
+  const reg = await register();
+  const tIssue = new Date(Date.now() + 60_000);
+  const linkChallenge = await createDeviceChallenge(
+    {
+      deviceId: reg.deviceId,
+      vehicleId: reg.input.vehicleId,
+      requestedByUserId: reg.input.requestedByUserId,
+      requestedByMembershipId: reg.input.requestedByMembershipId,
+    },
+    { clock: () => tIssue },
+  );
+  assert.equal(linkChallenge.ok, true);
+  if (!linkChallenge.ok) throw new Error('unreachable');
+
+  const linkSig = signCanonicalChallenge(reg.key.privateKey, linkChallenge.data);
+
+  // Hold an uncommitted write lock on devices during attempt 1 so attempt 1 deterministically hits WriteConflict (112),
+  // then release the lock on attempt 2 when clock advances past expiresAt!
+  let linkAttempt = 0;
+  let linkBlockerCleanup: Promise<unknown> | undefined;
+  const blockerSession = await mongoose.startSession();
+  blockerSession.startTransaction({ readConcern: { level: 'snapshot' } });
+  await db()
+    .collection('devices')
+    .updateOne(
+      { _id: reg.deviceId },
+      { $set: { lastSeenAt: tIssue } },
+      { session: blockerSession },
+    );
+
+  const linkResult = await completeDeviceLink(
+    {
+      deviceId: String(reg.deviceId),
+      vehicleId: reg.input.vehicleId,
+      challengeId: linkChallenge.challengeId,
+      challenge: linkChallenge.challenge,
+      signature: linkSig,
+      actorUserId: reg.input.requestedByUserId,
+      actorMembershipId: reg.input.requestedByMembershipId,
+    },
+    {
+      clock: () => {
+        linkAttempt += 1;
+        if (linkAttempt === 1) {
+          return new Date(tIssue.getTime() + 10_000);
+        }
+        linkBlockerCleanup ??= blockerSession
+          .abortTransaction()
+          .finally(() => blockerSession.endSession());
+        return new Date(linkChallenge.expiresAt.getTime() + 1_000);
+      },
+    },
+  );
+  await linkBlockerCleanup;
+  assert.deepEqual(linkResult, { linked: false, reason: 'INVALID_CHALLENGE' });
+  assert.ok(linkAttempt >= 2, 'link transaction must retry and re-read clock');
+
+  // 2. Rotation challenge expiry across transactional retry
+  const active = await linkedDevice();
+  const activeDeviceId = String(active.deviceId);
+  const activeCredId = String(active.credentialId);
+  const nextKey = keyPair();
+  const rotChallenge = await createDeviceCredentialRotationChallenge(
+    {
+      deviceId: activeDeviceId,
+      vehicleId: active.input.vehicleId,
+      actorUserId: active.input.requestedByUserId,
+      actorMembershipId: active.input.requestedByMembershipId,
+      expectedPreviousCredentialId: activeCredId,
+      newPublicKey: nextKey.pem,
+    },
+    { clock: () => tIssue },
+  );
+  const rotProofs = signRotationProofs({
+    previousPrivateKey: active.key.privateKey,
+    newPrivateKey: nextKey.privateKey,
+    previousPem: active.key.pem,
+    newPem: nextKey.pem,
+    deviceId: activeDeviceId,
+    vehicleId: active.input.vehicleId,
+    actorUserId: active.input.requestedByUserId,
+    actorMembershipId: active.input.requestedByMembershipId,
+    previousCredentialId: activeCredId,
+    challengeId: rotChallenge.challengeId,
+    challenge: rotChallenge.challenge,
+  });
+
+  let rotAttempt = 0;
+  let rotBlockerCleanup: Promise<unknown> | undefined;
+  const rotBlocker = await mongoose.startSession();
+  rotBlocker.startTransaction({ readConcern: { level: 'snapshot' } });
+  await db()
+    .collection('device_credentials')
+    .updateOne(
+      { _id: active.credentialId },
+      { $set: { updatedAt: tIssue } },
+      { session: rotBlocker },
+    );
+
+  await rejectsWithCode(
+    completeDeviceCredentialRotation(
+      {
+        principal: idempotentPrincipal('deviceCredentialRotate', 'idem-rot-expire-retry'),
+        deviceId: activeDeviceId,
+        vehicleId: active.input.vehicleId,
+        actorUserId: active.input.requestedByUserId,
+        actorMembershipId: active.input.requestedByMembershipId,
+        challengeId: rotChallenge.challengeId,
+        challenge: rotChallenge.challenge,
+        newPublicKey: nextKey.pem,
+        previousSignature: rotProofs.previousSignature,
+        newSignature: rotProofs.newSignature,
+      },
+      {
+        clock: () => {
+          rotAttempt += 1;
+          if (rotAttempt === 1) {
+            return new Date(tIssue.getTime() + 10_000);
+          }
+          rotBlockerCleanup ??= rotBlocker
+            .abortTransaction()
+            .finally(() => rotBlocker.endSession());
+          return new Date(new Date(rotChallenge.expiresAt).getTime() + 1_000);
+        },
+      },
+    ),
+    'INVALID_CHALLENGE',
+  );
+  await rotBlockerCleanup;
+  assert.ok(rotAttempt >= 2, 'rotation transaction must retry and re-read clock');
+});
+
+test('TKT-017 historical receipts remain immutable while currentDevice reflects subsequent B->C rotation, COMPROMISED, or REVOKED without stale binding', async () => {
+  // Scenario 1: A -> B, then B -> C, then retry A -> B
+  const s1 = await linkedDevice();
+  const s1DeviceId = String(s1.deviceId);
+  const s1CredAId = String(s1.credentialId);
+  const keyB1 = keyPair();
+  const chAB1 = await createDeviceCredentialRotationChallenge({
+    deviceId: s1DeviceId,
+    vehicleId: s1.input.vehicleId,
+    actorUserId: s1.input.requestedByUserId,
+    actorMembershipId: s1.input.requestedByMembershipId,
+    expectedPreviousCredentialId: s1CredAId,
+    newPublicKey: keyB1.pem,
+  });
+  const proofsAB1 = signRotationProofs({
+    previousPrivateKey: s1.key.privateKey,
+    newPrivateKey: keyB1.privateKey,
+    previousPem: s1.key.pem,
+    newPem: keyB1.pem,
+    deviceId: s1DeviceId,
+    vehicleId: s1.input.vehicleId,
+    actorUserId: s1.input.requestedByUserId,
+    actorMembershipId: s1.input.requestedByMembershipId,
+    previousCredentialId: s1CredAId,
+    challengeId: chAB1.challengeId,
+    challenge: chAB1.challenge,
+  });
+  const rotAB1 = await completeDeviceCredentialRotation({
+    principal: idempotentPrincipal('deviceCredentialRotate', 'idem-s1-ab'),
+    deviceId: s1DeviceId,
+    vehicleId: s1.input.vehicleId,
+    actorUserId: s1.input.requestedByUserId,
+    actorMembershipId: s1.input.requestedByMembershipId,
+    challengeId: chAB1.challengeId,
+    challenge: chAB1.challenge,
+    newPublicKey: keyB1.pem,
+    previousSignature: proofsAB1.previousSignature,
+    newSignature: proofsAB1.newSignature,
+  });
+
+  const keyC1 = keyPair();
+  const chBC1 = await createDeviceCredentialRotationChallenge({
+    deviceId: s1DeviceId,
+    vehicleId: s1.input.vehicleId,
+    actorUserId: s1.input.requestedByUserId,
+    actorMembershipId: s1.input.requestedByMembershipId,
+    expectedPreviousCredentialId: rotAB1.receipt.newCredentialId,
+    newPublicKey: keyC1.pem,
+  });
+  const proofsBC1 = signRotationProofs({
+    previousPrivateKey: keyB1.privateKey,
+    newPrivateKey: keyC1.privateKey,
+    previousPem: keyB1.pem,
+    newPem: keyC1.pem,
+    deviceId: s1DeviceId,
+    vehicleId: s1.input.vehicleId,
+    actorUserId: s1.input.requestedByUserId,
+    actorMembershipId: s1.input.requestedByMembershipId,
+    previousCredentialId: rotAB1.receipt.newCredentialId,
+    challengeId: chBC1.challengeId,
+    challenge: chBC1.challenge,
+  });
+  const rotBC1 = await completeDeviceCredentialRotation({
+    principal: idempotentPrincipal('deviceCredentialRotate', 'idem-s1-bc'),
+    deviceId: s1DeviceId,
+    vehicleId: s1.input.vehicleId,
+    actorUserId: s1.input.requestedByUserId,
+    actorMembershipId: s1.input.requestedByMembershipId,
+    challengeId: chBC1.challengeId,
+    challenge: chBC1.challenge,
+    newPublicKey: keyC1.pem,
+    previousSignature: proofsBC1.previousSignature,
+    newSignature: proofsBC1.newSignature,
+  });
+
+  const replayABAfterBC = await completeDeviceCredentialRotation({
+    principal: idempotentPrincipal('deviceCredentialRotate', 'idem-s1-ab'),
+    deviceId: s1DeviceId,
+    vehicleId: s1.input.vehicleId,
+    actorUserId: s1.input.requestedByUserId,
+    actorMembershipId: s1.input.requestedByMembershipId,
+    challengeId: chAB1.challengeId,
+    challenge: chAB1.challenge,
+    newPublicKey: keyB1.pem,
+    previousSignature: proofsAB1.previousSignature,
+    newSignature: proofsAB1.newSignature,
+  });
+  assert.equal(replayABAfterBC.replayed, true);
+  assert.deepEqual(replayABAfterBC.receipt, rotAB1.receipt);
+  assert.equal(
+    replayABAfterBC.currentDevice.credential?.credentialId,
+    rotBC1.receipt.newCredentialId,
+  );
+
+  // Scenario 2 & 3: A -> B, then COMPROMISED (replay A->B), then REVOKED (replay A->B again)
+  const s2 = await linkedDevice();
+  const s2DeviceId = String(s2.deviceId);
+  const s2CredAId = String(s2.credentialId);
+  const keyB2 = keyPair();
+  const chAB2 = await createDeviceCredentialRotationChallenge({
+    deviceId: s2DeviceId,
+    vehicleId: s2.input.vehicleId,
+    actorUserId: s2.input.requestedByUserId,
+    actorMembershipId: s2.input.requestedByMembershipId,
+    expectedPreviousCredentialId: s2CredAId,
+    newPublicKey: keyB2.pem,
+  });
+  const proofsAB2 = signRotationProofs({
+    previousPrivateKey: s2.key.privateKey,
+    newPrivateKey: keyB2.privateKey,
+    previousPem: s2.key.pem,
+    newPem: keyB2.pem,
+    deviceId: s2DeviceId,
+    vehicleId: s2.input.vehicleId,
+    actorUserId: s2.input.requestedByUserId,
+    actorMembershipId: s2.input.requestedByMembershipId,
+    previousCredentialId: s2CredAId,
+    challengeId: chAB2.challengeId,
+    challenge: chAB2.challenge,
+  });
+  const rotAB2 = await completeDeviceCredentialRotation({
+    principal: idempotentPrincipal('deviceCredentialRotate', 'idem-s2-ab'),
+    deviceId: s2DeviceId,
+    vehicleId: s2.input.vehicleId,
+    actorUserId: s2.input.requestedByUserId,
+    actorMembershipId: s2.input.requestedByMembershipId,
+    challengeId: chAB2.challengeId,
+    challenge: chAB2.challenge,
+    newPublicKey: keyB2.pem,
+    previousSignature: proofsAB2.previousSignature,
+    newSignature: proofsAB2.newSignature,
+  });
+
+  const compromised = await compromiseDeviceWithIdempotency({
+    principal: idempotentPrincipal('deviceCompromise', 'idem-s2-comp'),
+    deviceId: s2DeviceId,
+    vehicleId: s2.input.vehicleId,
+    actorUserId: s2.input.requestedByUserId,
+    actorMembershipId: s2.input.requestedByMembershipId,
+  });
+  assert.equal(compromised.currentDevice.status, 'COMPROMISED');
+  assert.equal(await findEffectiveDeviceBinding(s2DeviceId), null);
+
+  const replayAfterCompromise = await completeDeviceCredentialRotation({
+    principal: idempotentPrincipal('deviceCredentialRotate', 'idem-s2-ab'),
+    deviceId: s2DeviceId,
+    vehicleId: s2.input.vehicleId,
+    actorUserId: s2.input.requestedByUserId,
+    actorMembershipId: s2.input.requestedByMembershipId,
+    challengeId: chAB2.challengeId,
+    challenge: chAB2.challenge,
+    newPublicKey: keyB2.pem,
+    previousSignature: proofsAB2.previousSignature,
+    newSignature: proofsAB2.newSignature,
+  });
+  assert.equal(replayAfterCompromise.replayed, true);
+  assert.deepEqual(replayAfterCompromise.receipt, rotAB2.receipt);
+  assert.equal(replayAfterCompromise.currentDevice.status, 'COMPROMISED');
+  assert.equal(replayAfterCompromise.currentDevice.operational, false);
+  assert.equal(await findEffectiveDeviceBinding(s2DeviceId), null);
+
+  await revokeDevice({
+    deviceId: s2DeviceId,
+    expectedVehicleId: s2.input.vehicleId,
+    reason: 'SECURITY_COMPROMISE',
+    actor: userActor(s2.input.requestedByUserId),
+    requestId: 'req-s2-final-revoke',
+  });
+
+  const replayAfterRevoke = await completeDeviceCredentialRotation({
+    principal: idempotentPrincipal('deviceCredentialRotate', 'idem-s2-ab'),
+    deviceId: s2DeviceId,
+    vehicleId: s2.input.vehicleId,
+    actorUserId: s2.input.requestedByUserId,
+    actorMembershipId: s2.input.requestedByMembershipId,
+    challengeId: chAB2.challengeId,
+    challenge: chAB2.challenge,
+    newPublicKey: keyB2.pem,
+    previousSignature: proofsAB2.previousSignature,
+    newSignature: proofsAB2.newSignature,
+  });
+  assert.equal(replayAfterRevoke.replayed, true);
+  assert.deepEqual(replayAfterRevoke.receipt, rotAB2.receipt);
+  assert.equal(replayAfterRevoke.currentDevice.status, 'REVOKED');
+  assert.equal(replayAfterRevoke.currentDevice.operational, false);
+  assert.equal(await findEffectiveDeviceBinding(s2DeviceId), null);
+});
+
+test('TKT-017 repeating historical credential revocation preserves A audit without revoking B or invalidating B challenges', async () => {
+  const dev = await linkedDevice();
+  const deviceId = String(dev.deviceId);
+  const credAId = String(dev.credentialId);
+  const keyB = keyPair();
+  const chAB = await createDeviceCredentialRotationChallenge({
+    deviceId,
+    vehicleId: dev.input.vehicleId,
+    actorUserId: dev.input.requestedByUserId,
+    actorMembershipId: dev.input.requestedByMembershipId,
+    expectedPreviousCredentialId: credAId,
+    newPublicKey: keyB.pem,
+  });
+  const proofsAB = signRotationProofs({
+    previousPrivateKey: dev.key.privateKey,
+    newPrivateKey: keyB.privateKey,
+    previousPem: dev.key.pem,
+    newPem: keyB.pem,
+    deviceId,
+    vehicleId: dev.input.vehicleId,
+    actorUserId: dev.input.requestedByUserId,
+    actorMembershipId: dev.input.requestedByMembershipId,
+    previousCredentialId: credAId,
+    challengeId: chAB.challengeId,
+    challenge: chAB.challenge,
+  });
+  const rotAB = await completeDeviceCredentialRotation({
+    principal: idempotentPrincipal('deviceCredentialRotate', 'idem-hist-ab'),
+    deviceId,
+    vehicleId: dev.input.vehicleId,
+    actorUserId: dev.input.requestedByUserId,
+    actorMembershipId: dev.input.requestedByMembershipId,
+    challengeId: chAB.challengeId,
+    challenge: chAB.challenge,
+    newPublicKey: keyB.pem,
+    previousSignature: proofsAB.previousSignature,
+    newSignature: proofsAB.newSignature,
+  });
+
+  // Issue a fresh rotation challenge on active credential B (B -> C) BEFORE revoking historical A
+  const keyC = keyPair();
+  const chBC = await createDeviceCredentialRotationChallenge({
+    deviceId,
+    vehicleId: dev.input.vehicleId,
+    actorUserId: dev.input.requestedByUserId,
+    actorMembershipId: dev.input.requestedByMembershipId,
+    expectedPreviousCredentialId: rotAB.receipt.newCredentialId,
+    newPublicKey: keyC.pem,
+  });
+
+  // Attempt individual revocation of historical credential A with a DIFFERENT administrative reason
+  const repeatRevokeA = await revokeDeviceCredentialWithIdempotency({
+    principal: idempotentPrincipal('deviceCredentialRevoke', 'idem-revoke-hist-a'),
+    deviceId,
+    credentialId: credAId,
+    vehicleId: dev.input.vehicleId,
+    actorUserId: dev.input.requestedByUserId,
+    actorMembershipId: dev.input.requestedByMembershipId,
+    reason: 'LOST',
+  });
+
+  assert.equal(repeatRevokeA.replayed, false);
+  assert.equal(repeatRevokeA.receipt.created, false);
+  assert.equal(repeatRevokeA.receipt.credentialId, credAId);
+  assert.equal(repeatRevokeA.receipt.revocationId, rotAB.receipt.revocationId);
+  assert.equal(repeatRevokeA.receipt.reason, 'CREDENTIAL_ROTATED');
+  assert.equal(repeatRevokeA.currentDevice.operational, true);
+  assert.equal(repeatRevokeA.currentDevice.credential?.credentialId, rotAB.receipt.newCredentialId);
+  assert.equal(await DeviceRevocationModel.countDocuments({ deviceId: dev.deviceId }), 1);
+
+  // Active B's in-flight rotation challenge B -> C was NOT invalidated and completes cleanly!
+  const proofsBC = signRotationProofs({
+    previousPrivateKey: keyB.privateKey,
+    newPrivateKey: keyC.privateKey,
+    previousPem: keyB.pem,
+    newPem: keyC.pem,
+    deviceId,
+    vehicleId: dev.input.vehicleId,
+    actorUserId: dev.input.requestedByUserId,
+    actorMembershipId: dev.input.requestedByMembershipId,
+    previousCredentialId: rotAB.receipt.newCredentialId,
+    challengeId: chBC.challengeId,
+    challenge: chBC.challenge,
+  });
+  const rotBC = await completeDeviceCredentialRotation({
+    principal: idempotentPrincipal('deviceCredentialRotate', 'idem-hist-bc'),
+    deviceId,
+    vehicleId: dev.input.vehicleId,
+    actorUserId: dev.input.requestedByUserId,
+    actorMembershipId: dev.input.requestedByMembershipId,
+    challengeId: chBC.challengeId,
+    challenge: chBC.challenge,
+    newPublicKey: keyC.pem,
+    previousSignature: proofsBC.previousSignature,
+    newSignature: proofsBC.newSignature,
+  });
+  assert.equal(rotBC.currentDevice.credential?.credentialId, rotBC.receipt.newCredentialId);
+
+  // Revoking the LIVE credential C invalidates C's pending challenges and removes operational status
+  const keyD = keyPair();
+  await createDeviceCredentialRotationChallenge({
+    deviceId,
+    vehicleId: dev.input.vehicleId,
+    actorUserId: dev.input.requestedByUserId,
+    actorMembershipId: dev.input.requestedByMembershipId,
+    expectedPreviousCredentialId: rotBC.receipt.newCredentialId,
+    newPublicKey: keyD.pem,
+  });
+  const revokeLiveC = await revokeDeviceCredentialWithIdempotency({
+    principal: idempotentPrincipal('deviceCredentialRevoke', 'idem-revoke-live-c'),
+    deviceId,
+    credentialId: rotBC.receipt.newCredentialId,
+    vehicleId: dev.input.vehicleId,
+    actorUserId: dev.input.requestedByUserId,
+    actorMembershipId: dev.input.requestedByMembershipId,
+    reason: 'SECURITY_COMPROMISE',
+  });
+  assert.equal(revokeLiveC.receipt.created, true);
+  assert.equal(revokeLiveC.receipt.reason, 'SECURITY_COMPROMISE');
+  assert.equal(revokeLiveC.currentDevice.status, 'ACTIVE');
+  assert.equal(revokeLiveC.currentDevice.operational, false);
+  assert.equal(await findEffectiveDeviceBinding(deviceId), null);
+  const invalidatedD = await DeviceRotationChallengeModel.findOne({
+    previousCredentialId: rotBC.receipt.newCredentialId,
+  })
+    .lean()
+    .exec();
+  assert.ok(invalidatedD?.usedAt instanceof Date);
+});
+
+test('TKT-017 COMPROMISED handles expired ACTIVE credentials, zero-active-credential devices, repeat audit stability, and COMPROMISED -> REVOKED', async () => {
+  // 1. ACTIVE device whose persisted ACTIVE credential is already expired in wall-clock time
+  const expDev = await linkedDevice();
+  const expDeviceId = String(expDev.deviceId);
+  const expCredId = String(expDev.credentialId);
+  await db()
+    .collection('device_credentials')
+    .updateOne(
+      { _id: expDev.credentialId },
+      { $set: { expiresAt: new Date('2020-01-01T00:00:00.000Z') } },
+    );
+
+  // Normal rotation must reject expired previous credential
+  await rejectsWithCode(
+    createDeviceCredentialRotationChallenge({
+      deviceId: expDeviceId,
+      vehicleId: expDev.input.vehicleId,
+      actorUserId: expDev.input.requestedByUserId,
+      actorMembershipId: expDev.input.requestedByMembershipId,
+      expectedPreviousCredentialId: expCredId,
+      newPublicKey: keyPair().pem,
+    }),
+    'CREDENTIAL_UNAVAILABLE',
+  );
+
+  // Compromising revokes the persisted ACTIVE credential even though it was expired
+  const compExp = await compromiseDeviceWithIdempotency({
+    principal: idempotentPrincipal('deviceCompromise', 'idem-comp-expired'),
+    deviceId: expDeviceId,
+    vehicleId: expDev.input.vehicleId,
+    actorUserId: expDev.input.requestedByUserId,
+    actorMembershipId: expDev.input.requestedByMembershipId,
+  });
+  assert.equal(compExp.receipt.created, true);
+  assert.equal(compExp.receipt.revokedCredentialId, expCredId);
+  assert.ok(compExp.receipt.credentialRevocationId);
+  const credAfterComp = await DeviceCredentialModel.findById(expCredId).lean().exec();
+  assert.equal(credAfterComp?.status, 'REVOKED');
+
+  // 2. ACTIVE device with NO active credential (credential already individually revoked)
+  const noCredDev = await linkedDevice();
+  const noCredDeviceId = String(noCredDev.deviceId);
+  await revokeDeviceCredential({
+    deviceId: noCredDeviceId,
+    credentialId: String(noCredDev.credentialId),
+    expectedVehicleId: noCredDev.input.vehicleId,
+    reason: 'LOST',
+    actor: userActor(noCredDev.input.requestedByUserId),
+    requestId: 'req-pre-revoke-cred',
+  });
+
+  const firstComp = await compromiseDeviceWithIdempotency({
+    principal: idempotentPrincipal('deviceCompromise', 'idem-comp-nocred-1'),
+    deviceId: noCredDeviceId,
+    vehicleId: noCredDev.input.vehicleId,
+    actorUserId: noCredDev.input.requestedByUserId,
+    actorMembershipId: noCredDev.input.requestedByMembershipId,
+  });
+  assert.equal(firstComp.receipt.created, true);
+  assert.equal(firstComp.receipt.revokedCredentialId, null);
+  assert.equal(firstComp.receipt.credentialRevocationId, null);
+  assert.equal(firstComp.currentDevice.status, 'COMPROMISED');
+  assert.ok(firstComp.currentDevice.compromisedAt);
+  assert.equal(firstComp.currentDevice.compromisedByUserId, noCredDev.input.requestedByUserId);
+
+  // Repeated compromise with a DIFFERENT idempotency key and user preserves original audit & creates no duplicate events
+  const secondOwnerId = String(new Types.ObjectId());
+  const repeatComp = await compromiseDeviceWithIdempotency({
+    principal: idempotentPrincipal('deviceCompromise', 'idem-comp-nocred-2'),
+    deviceId: noCredDeviceId,
+    vehicleId: noCredDev.input.vehicleId,
+    actorUserId: secondOwnerId,
+    actorMembershipId: String(new Types.ObjectId()),
+  });
+  assert.equal(repeatComp.replayed, false);
+  assert.equal(repeatComp.receipt.created, false);
+  assert.equal(repeatComp.receipt.compromisedAt, firstComp.receipt.compromisedAt);
+  assert.equal(repeatComp.currentDevice.compromisedByUserId, noCredDev.input.requestedByUserId);
+  assert.equal(
+    await DeviceRevocationModel.countDocuments({
+      deviceId: noCredDev.deviceId,
+      targetType: 'DEVICE',
+    }),
+    0,
+    'COMPROMISED must not consume the terminal DEVICE revocation slot',
+  );
+
+  // Metadata is frozen in COMPROMISED
+  await rejectsWithCode(
+    updateDeviceMetadata({
+      deviceId: noCredDeviceId,
+      vehicleId: noCredDev.input.vehicleId,
+      metadata: { name: 'Mutated while compromised' },
+    }),
+    'DEVICE_COMPROMISED',
+  );
+
+  // Subsequent COMPROMISED -> REVOKED succeeds and preserves compromise audit
+  const terminalRevoke = await revokeDevice({
+    deviceId: noCredDeviceId,
+    expectedVehicleId: noCredDev.input.vehicleId,
+    reason: 'SECURITY_COMPROMISE',
+    actor: userActor(secondOwnerId),
+    requestId: 'req-comp-to-revoked',
+  });
+  assert.equal(terminalRevoke.created, true);
+  assert.equal(terminalRevoke.record?.status, 'REVOKED');
+  assert.equal(terminalRevoke.record?.compromisedAt, firstComp.receipt.compromisedAt);
+  assert.equal(terminalRevoke.record?.compromisedByUserId, noCredDev.input.requestedByUserId);
+});
+
+test('TKT-017 concurrent idempotency races, non-idempotency E11000 preservation, user key isolation, and HTTP v2 header propagation', async () => {
+  const dev = await linkedDevice();
+  const deviceId = String(dev.deviceId);
+  const [raceA, raceB] = await Promise.all([
+    compromiseDeviceWithIdempotency({
+      principal: idempotentPrincipal('deviceCompromise', 'idem-concurrent-comp'),
+      deviceId,
+      vehicleId: dev.input.vehicleId,
+      actorUserId: dev.input.requestedByUserId,
+      actorMembershipId: dev.input.requestedByMembershipId,
+    }),
+    compromiseDeviceWithIdempotency({
+      principal: idempotentPrincipal('deviceCompromise', 'idem-concurrent-comp'),
+      deviceId,
+      vehicleId: dev.input.vehicleId,
+      actorUserId: dev.input.requestedByUserId,
+      actorMembershipId: dev.input.requestedByMembershipId,
+    }),
+  ]);
+  assert.deepEqual(raceA.receipt, raceB.receipt);
+  assert.ok(
+    [raceA.replayed, raceB.replayed].includes(false) &&
+      [raceA.replayed, raceB.replayed].includes(true),
+    'one racer commits and the sibling recovers via E11000 replay',
+  );
+
+  // Same user + same key + different target device -> 409 IDEMPOTENCY_KEY_CONFLICT
+  const dev2Reg = await register({
+    vehicleId: dev.input.vehicleId,
+    requestedByUserId: dev.input.requestedByUserId,
+    requestedByMembershipId: dev.input.requestedByMembershipId,
+  });
+  const dev2Id = String(dev2Reg.deviceId);
+  await rejectsWithCode(
+    compromiseDeviceWithIdempotency({
+      principal: idempotentPrincipal('deviceCompromise', 'idem-concurrent-comp'),
+      deviceId: dev2Id,
+      vehicleId: dev.input.vehicleId,
+      actorUserId: dev.input.requestedByUserId,
+      actorMembershipId: dev.input.requestedByMembershipId,
+    }),
+    'IDEMPOTENCY_KEY_CONFLICT',
+  );
+
+  // Different user has an isolated idempotency key namespace (also exercises PENDING -> COMPROMISED!)
+  const otherUserId = String(new Types.ObjectId());
+  const otherComp = await compromiseDeviceWithIdempotency({
+    principal: idempotentPrincipal('deviceCompromise', 'idem-concurrent-comp'),
+    deviceId: dev2Id,
+    vehicleId: dev.input.vehicleId,
+    actorUserId: otherUserId,
+    actorMembershipId: String(new Types.ObjectId()),
+  });
+  assert.equal(otherComp.replayed, false);
+  assert.equal(otherComp.currentDevice.status, 'COMPROMISED');
+
+  // Non-idempotency E11000 (duplicate credential fingerprint race) is NOT masked as idempotency
+  const dev3 = await linkedDevice();
+  const dev3Id = String(dev3.deviceId);
+  const dev3CredId = String(dev3.credentialId);
+  const collidedKey = keyPair();
+  const ch3 = await createDeviceCredentialRotationChallenge({
+    deviceId: dev3Id,
+    vehicleId: dev3.input.vehicleId,
+    actorUserId: dev3.input.requestedByUserId,
+    actorMembershipId: dev3.input.requestedByMembershipId,
+    expectedPreviousCredentialId: dev3CredId,
+    newPublicKey: collidedKey.pem,
+  });
+  // Register another device claiming collidedKey AFTER ch3 was issued
+  await register({ publicKey: collidedKey.pem });
+  const proofs3 = signRotationProofs({
+    previousPrivateKey: dev3.key.privateKey,
+    newPrivateKey: collidedKey.privateKey,
+    previousPem: dev3.key.pem,
+    newPem: collidedKey.pem,
+    deviceId: dev3Id,
+    vehicleId: dev3.input.vehicleId,
+    actorUserId: dev3.input.requestedByUserId,
+    actorMembershipId: dev3.input.requestedByMembershipId,
+    previousCredentialId: dev3CredId,
+    challengeId: ch3.challengeId,
+    challenge: ch3.challenge,
+  });
+  await rejectsWithCode(
+    completeDeviceCredentialRotation({
+      principal: idempotentPrincipal('deviceCredentialRotate', 'idem-dup-fp-race'),
+      deviceId: dev3Id,
+      vehicleId: dev3.input.vehicleId,
+      actorUserId: dev3.input.requestedByUserId,
+      actorMembershipId: dev3.input.requestedByMembershipId,
+      challengeId: ch3.challengeId,
+      challenge: ch3.challenge,
+      newPublicKey: collidedKey.pem,
+      previousSignature: proofs3.previousSignature,
+      newSignature: proofs3.newSignature,
+    }),
+    'CREDENTIAL_ALREADY_REGISTERED',
+  );
+
+  // Unique index device_credential_revocation_id_unique blocks sharing a revocationId across two credentials
+  const sharedRevId = new Types.ObjectId();
+  await rejectsWithCode(
+    (async () => {
+      const dA = await linkedDevice();
+      const dB = await linkedDevice();
+      await db()
+        .collection('device_credentials')
+        .updateOne(
+          { _id: dA.credentialId },
+          { $set: { status: 'REVOKED', revokedAt: new Date(), revocationId: sharedRevId } },
+        );
+      try {
+        await db()
+          .collection('device_credentials')
+          .updateOne(
+            { _id: dB.credentialId },
+            { $set: { status: 'REVOKED', revokedAt: new Date(), revocationId: sharedRevId } },
+          );
+      } catch (err) {
+        if ((err as { code?: number }).code === 11000) {
+          throw new DeviceServiceError('IDEMPOTENCY_KEY_CONFLICT', 'duplicate revocationId');
+        }
+        throw err;
+      }
+    })(),
+    'IDEMPOTENCY_KEY_CONFLICT',
+  );
+
+  // HTTP internal endpoints enforce signed idempotency-key & CREDENTIAL_ROTATED rejection
+  const deps = setupDeviceTestAuth();
+  const app = createApp({
+    internalAuth: {
+      ...deps.internalAuth!,
+      nonces: new MongoNonceStore(db()),
+    },
+  });
+  await app.ready();
+  try {
+    const devHttp = await linkedDevice();
+    const devHttpId = String(devHttp.deviceId);
+    const devHttpCredId = String(devHttp.credentialId);
+    const compBodyObj = {
+      vehicleId: devHttp.input.vehicleId,
+      userId: devHttp.input.requestedByUserId,
+      membershipId: devHttp.input.requestedByMembershipId,
+    };
+    const compBodyBuf = Buffer.from(JSON.stringify(compBodyObj), 'utf8');
+    const compPath = `/internal/devices/${devHttpId}/compromise`;
+
+    const missingIdemRes = await app.inject({
+      method: 'POST',
+      url: compPath,
+      headers: v2Headers(compBodyBuf, 'POST', compPath, 'vehicle-service'),
+      payload: compBodyBuf,
+    });
+    assert.equal(missingIdemRes.statusCode, 400);
+
+    // Reject CREDENTIAL_ROTATED on administrative credential revoke endpoint
+    const badReasonBuf = Buffer.from(
+      JSON.stringify({
+        vehicleId: devHttp.input.vehicleId,
+        userId: devHttp.input.requestedByUserId,
+        membershipId: devHttp.input.requestedByMembershipId,
+        reason: 'CREDENTIAL_ROTATED',
+      }),
+      'utf8',
+    );
+    const badReasonPath = `/internal/devices/${devHttpId}/credentials/${devHttpCredId}/revoke`;
+    const badReasonRes = await app.inject({
+      method: 'POST',
+      url: badReasonPath,
+      headers: v2Headers(badReasonBuf, 'POST', badReasonPath, 'vehicle-service', 'idem-bad-reason'),
+      payload: badReasonBuf,
+    });
+    assert.equal(badReasonRes.statusCode, 400);
+
+    // Commit compromise via HTTP, then replay with a NEW x-nonce and the SAME Idempotency-Key
+    const compRes1 = await app.inject({
+      method: 'POST',
+      url: compPath,
+      headers: v2Headers(compBodyBuf, 'POST', compPath, 'vehicle-service', 'idem-http-comp-01'),
+      payload: compBodyBuf,
+    });
+    assert.equal(compRes1.statusCode, 200);
+    assert.equal(compRes1.json().replayed, false);
+
+    const compRes2 = await app.inject({
+      method: 'POST',
+      url: compPath,
+      headers: v2Headers(compBodyBuf, 'POST', compPath, 'vehicle-service', 'idem-http-comp-01'),
+      payload: compBodyBuf,
+    });
+    assert.equal(compRes2.statusCode, 200);
+    assert.equal(compRes2.json().replayed, true);
+    assert.deepEqual(compRes2.json().receipt, compRes1.json().receipt);
+  } finally {
+    await app.close();
+  }
+});
+
+test('TKT-017 revocation history paginates deterministically by (revokedAt DESC, _id DESC) using index scan without SORT', async () => {
+  const dev = await linkedDevice();
+  const deviceId = String(dev.deviceId);
+  const credAId = String(dev.credentialId);
+  const tiedTime = new Date(Date.now() + 60_000);
+
+  // Rotate A -> B and B -> C at the EXACT same timestamp to force a tie on revokedAt
+  const keyB = keyPair();
+  const chAB = await createDeviceCredentialRotationChallenge(
+    {
+      deviceId,
+      vehicleId: dev.input.vehicleId,
+      actorUserId: dev.input.requestedByUserId,
+      actorMembershipId: dev.input.requestedByMembershipId,
+      expectedPreviousCredentialId: credAId,
+      newPublicKey: keyB.pem,
+    },
+    { clock: () => tiedTime },
+  );
+  const proofsAB = signRotationProofs({
+    previousPrivateKey: dev.key.privateKey,
+    newPrivateKey: keyB.privateKey,
+    previousPem: dev.key.pem,
+    newPem: keyB.pem,
+    deviceId,
+    vehicleId: dev.input.vehicleId,
+    actorUserId: dev.input.requestedByUserId,
+    actorMembershipId: dev.input.requestedByMembershipId,
+    previousCredentialId: credAId,
+    challengeId: chAB.challengeId,
+    challenge: chAB.challenge,
+  });
+  const rotAB = await completeDeviceCredentialRotation(
+    {
+      principal: idempotentPrincipal('deviceCredentialRotate', 'idem-hist-tie-1'),
+      deviceId,
+      vehicleId: dev.input.vehicleId,
+      actorUserId: dev.input.requestedByUserId,
+      actorMembershipId: dev.input.requestedByMembershipId,
+      challengeId: chAB.challengeId,
+      challenge: chAB.challenge,
+      newPublicKey: keyB.pem,
+      previousSignature: proofsAB.previousSignature,
+      newSignature: proofsAB.newSignature,
+    },
+    { clock: () => tiedTime },
+  );
+
+  const keyC = keyPair();
+  const chBC = await createDeviceCredentialRotationChallenge(
+    {
+      deviceId,
+      vehicleId: dev.input.vehicleId,
+      actorUserId: dev.input.requestedByUserId,
+      actorMembershipId: dev.input.requestedByMembershipId,
+      expectedPreviousCredentialId: rotAB.receipt.newCredentialId,
+      newPublicKey: keyC.pem,
+    },
+    { clock: () => tiedTime },
+  );
+  const proofsBC = signRotationProofs({
+    previousPrivateKey: keyB.privateKey,
+    newPrivateKey: keyC.privateKey,
+    previousPem: keyB.pem,
+    newPem: keyC.pem,
+    deviceId,
+    vehicleId: dev.input.vehicleId,
+    actorUserId: dev.input.requestedByUserId,
+    actorMembershipId: dev.input.requestedByMembershipId,
+    previousCredentialId: rotAB.receipt.newCredentialId,
+    challengeId: chBC.challengeId,
+    challenge: chBC.challenge,
+  });
+  await completeDeviceCredentialRotation(
+    {
+      principal: idempotentPrincipal('deviceCredentialRotate', 'idem-hist-tie-2'),
+      deviceId,
+      vehicleId: dev.input.vehicleId,
+      actorUserId: dev.input.requestedByUserId,
+      actorMembershipId: dev.input.requestedByMembershipId,
+      challengeId: chBC.challengeId,
+      challenge: chBC.challenge,
+      newPublicKey: keyC.pem,
+      previousSignature: proofsBC.previousSignature,
+      newSignature: proofsBC.newSignature,
+    },
+    { clock: () => tiedTime },
+  );
+
+  // Later terminal device revocation
+  await revokeDevice(
+    {
+      deviceId,
+      expectedVehicleId: dev.input.vehicleId,
+      reason: 'REPLACED',
+      actor: userActor(dev.input.requestedByUserId),
+      requestId: 'req-hist-tie-3',
+    },
+    { clock: () => new Date(tiedTime.getTime() + 5_000) },
+  );
+
+  // Page 1 (limit 2) + Page 2 (limit 2) covers all 3 revocation events (device + tied cred B + tied cred A) without duplicates
+  const page1 = await listInternalDeviceRevocations({
+    deviceId,
+    vehicleId: dev.input.vehicleId,
+    limit: 2,
+  });
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.revocations.length, 2);
+
+  const lastP1 = page1.revocations[1]!;
+  const page2 = await listInternalDeviceRevocations({
+    deviceId,
+    vehicleId: dev.input.vehicleId,
+    limit: 2,
+    afterRevokedAt: lastP1.revokedAt,
+    afterId: lastP1.revocationId,
+  });
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.revocations.length, 1);
+
+  const allIds = [...page1.revocations, ...page2.revocations].map((r) => r.revocationId);
+  assert.equal(new Set(allIds).size, 3);
+  // Tied revokedAt events (cred B created after cred A) sort deterministically by _id DESC
+  assert.equal(page1.revocations[0]!.targetType, 'DEVICE');
+  assert.equal(page1.revocations[1]!.credentialId, rotAB.receipt.newCredentialId);
+  assert.equal(page2.revocations[0]!.credentialId, credAId);
+
+  // Verify MongoDB 8 winning query plan uses IXSCAN on device_revocation_device_history_cursor_idx with zero SORT stage
+  const explain = await db()
+    .collection('device_revocations')
+    .find({ deviceId: dev.deviceId })
+    .sort({ revokedAt: -1, _id: -1 })
+    .limit(3)
+    .explain('executionStats');
+  const winningPlanJson = JSON.stringify(explain.queryPlanner.winningPlan);
+  assert.ok(winningPlanJson.includes('device_revocation_device_history_cursor_idx'));
+  assert.equal(winningPlanJson.includes('"stage":"SORT"'), false);
+});
+
+test('TKT-016 -> TKT-017 upgrade fails closed before migration and upgrades indexes/collections without touching historical documents', async () => {
+  const currentDb = db();
+  await currentDb
+    .collection('device_credentials')
+    .dropIndex('device_credential_revocation_id_unique')
+    .catch(() => undefined);
+  await currentDb
+    .collection('device_revocations')
+    .dropIndex('device_revocation_device_history_cursor_idx')
+    .catch(() => undefined);
+  await currentDb
+    .collection(DeviceRotationChallengeModel.collection.name)
+    .drop()
+    .catch(() => undefined);
+  await currentDb
+    .collection(DeviceIdempotencyRecordModel.collection.name)
+    .drop()
+    .catch(() => undefined);
+  await currentDb.collection(DEVICE_MIGRATION_COLLECTION).insertOne({
+    _id: DEVICE_FOUNDATION_MIGRATION_ID as never,
+    appliedAt: new Date('2026-11-25T00:00:00.000Z'),
+    mode: 'tkt-016-seed',
+  });
+
+  // Seed historical TKT-016 device (without compromisedAt / compromisedByUserId fields in raw BSON)
+  const histDevId = new Types.ObjectId();
+  const histCredId = new Types.ObjectId();
+  const histVehId = new Types.ObjectId();
+  const histUserId = new Types.ObjectId();
+  const histMemId = new Types.ObjectId();
+  const parsedHistKey = parseDevicePublicKey(keyPair().pem);
+  const t0 = new Date('2026-11-25T10:00:00.000Z');
+
+  await currentDb.collection('devices').insertOne({
+    _id: histDevId,
+    vehicleId: histVehId,
+    identifier: 'tkt016-historical-active',
+    status: 'ACTIVE',
+    metadata: {
+      name: 'Mazda Module',
+      manufacturer: null,
+      hardwareModel: null,
+      hardwareRevision: null,
+      firmwareVersion: null,
+      serialNumber: null,
+    },
+    requestedByUserId: histUserId,
+    requestedByMembershipId: histMemId,
+    linkedByUserId: histUserId,
+    linkedAt: t0,
+    revokedAt: null,
+    revocationId: null,
+    lastSeenAt: t0,
+    createdAt: t0,
+    updatedAt: t0,
+  });
+  await currentDb.collection('device_credentials').insertOne({
+    _id: histCredId,
+    deviceId: histDevId,
+    keyId: 'dk_hist016xxxxxxxxxxxxxxx',
+    algorithm: 'Ed25519',
+    publicKey: parsedHistKey.publicKeyPem,
+    fingerprint: parsedHistKey.fingerprint,
+    status: 'ACTIVE',
+    activatedAt: t0,
+    expiresAt: null,
+    revokedAt: null,
+    revocationId: null,
+    createdAt: t0,
+    updatedAt: t0,
+  });
+
+  const beforeDeviceRaw = await currentDb.collection('devices').findOne({ _id: histDevId });
+  const beforeCredRaw = await currentDb
+    .collection('device_credentials')
+    .findOne({ _id: histCredId });
+
+  // Readiness fails closed before TKT-017 migration
+  const issuesBefore = await findCriticalDeviceIndexIssues(currentDb);
+  assert.ok(
+    issuesBefore.includes(
+      'Missing or invalid index device_credentials.device_credential_revocation_id_unique',
+    ),
+  );
+  assert.ok(
+    issuesBefore.includes(
+      'Missing or invalid index device_revocations.device_revocation_device_history_cursor_idx',
+    ),
+  );
+  assert.ok(
+    issuesBefore.includes(
+      'Missing or invalid index device_rotation_challenges.rotation_challenge_hash_unique',
+    ),
+  );
+  assert.ok(
+    issuesBefore.includes(
+      'Missing or invalid index device_idempotency_records.device_idempotency_key_unique',
+    ),
+  );
+  await assert.rejects(() => assertDeviceDatabaseReady(), DeviceSchemaNotReadyError);
+  await assert.rejects(
+    () => inspectDeviceMigrationPostflight(currentDb),
+    DeviceSchemaNotReadyError,
+  );
+
+  const preflight = await inspectDeviceMigrationPreflight(currentDb);
+  assert.equal(preflight.canMigrateSafely, true);
+  assert.deepEqual(preflight.blockingReasons, []);
+
+  const applied = await applyDeviceFoundationMigration(currentDb);
+  assert.deepEqual(applied.missingOrInvalidIndexIssues, []);
+  const postflight = await inspectDeviceMigrationPostflight(currentDb);
+  assert.equal(postflight.migrationRecorded, true);
+  assert.deepEqual(postflight.missingOrInvalidIndexIssues, []);
+  await assertDeviceDatabaseReady();
+
+  // Historical documents remain bit-for-bit untouched
+  assert.deepEqual(
+    await currentDb.collection('devices').findOne({ _id: histDevId }),
+    beforeDeviceRaw,
+  );
+  assert.deepEqual(
+    await currentDb.collection('device_credentials').findOne({ _id: histCredId }),
+    beforeCredRaw,
+  );
+
+  // Projections map missing compromisedAt / compromisedByUserId to null cleanly
+  const detail = await getInternalDeviceById(String(histDevId));
+  assert.equal(detail?.compromisedAt, null);
+  assert.equal(detail?.compromisedByUserId, null);
+});
+
+test('TKT-017 idempotency expiration: before expiresAt, expired record still physically present before TTL sweep, and post-sweep domain semantics', async () => {
+  const t0 = new Date(Date.now() + 60_000);
+  const beforeExpiry = new Date(t0.getTime() + 24 * 60 * 60 * 1000 - 1_000);
+  const atExpiry = new Date(t0.getTime() + 24 * 60 * 60 * 1000);
+  const afterSweep = new Date(t0.getTime() + 24 * 60 * 60 * 1000 + 60_000);
+
+  // 1) Rotation: before expiresAt -> replayed; expired physically present -> 409 IDEMPOTENCY_KEY_CONFLICT;
+  //    after physical TTL removal -> 409 INVALID_CHALLENGE (consumed challenge prevents re-execution)
+  const rotDev = await linkedDevice();
+  const rotDevId = String(rotDev.deviceId);
+  const rotCredAId = String(rotDev.credentialId);
+  const keyB = keyPair();
+  const ch = await createDeviceCredentialRotationChallenge(
+    {
+      deviceId: rotDevId,
+      vehicleId: rotDev.input.vehicleId,
+      actorUserId: rotDev.input.requestedByUserId,
+      actorMembershipId: rotDev.input.requestedByMembershipId,
+      expectedPreviousCredentialId: rotCredAId,
+      newPublicKey: keyB.pem,
+    },
+    { clock: () => t0 },
+  );
+  const proofs = signRotationProofs({
+    previousPrivateKey: rotDev.key.privateKey,
+    newPrivateKey: keyB.privateKey,
+    previousPem: rotDev.key.pem,
+    newPem: keyB.pem,
+    deviceId: rotDevId,
+    vehicleId: rotDev.input.vehicleId,
+    actorUserId: rotDev.input.requestedByUserId,
+    actorMembershipId: rotDev.input.requestedByMembershipId,
+    previousCredentialId: rotCredAId,
+    challengeId: ch.challengeId,
+    challenge: ch.challenge,
+  });
+  const rotCall = (clockAt: Date) =>
+    completeDeviceCredentialRotation(
+      {
+        principal: idempotentPrincipal('deviceCredentialRotate', 'idem-exp-rot'),
+        deviceId: rotDevId,
+        vehicleId: rotDev.input.vehicleId,
+        actorUserId: rotDev.input.requestedByUserId,
+        actorMembershipId: rotDev.input.requestedByMembershipId,
+        challengeId: ch.challengeId,
+        challenge: ch.challenge,
+        newPublicKey: keyB.pem,
+        previousSignature: proofs.previousSignature,
+        newSignature: proofs.newSignature,
+      },
+      { clock: () => clockAt },
+    );
+
+  const initialRot = await rotCall(t0);
+  assert.equal(initialRot.replayed, false);
+
+  const validReplayRot = await rotCall(beforeExpiry);
+  assert.equal(validReplayRot.replayed, true);
+  assert.deepEqual(validReplayRot.receipt, initialRot.receipt);
+
+  // Expired record still physically stored in MongoDB (TTL monitor has not swept yet):
+  // 24h window enforced deterministically without relying on TTL monitor punctuality!
+  const storedRotIdem = await DeviceIdempotencyRecordModel.findOne({
+    idempotencyKey: 'idem-exp-rot',
+  })
+    .lean()
+    .exec();
+  assert.ok(storedRotIdem, 'expired idempotency record still exists physically');
+  await rejectsWithCode(rotCall(atExpiry), 'IDEMPOTENCY_KEY_CONFLICT');
+  assert.ok(
+    await DeviceIdempotencyRecordModel.findOne({ idempotencyKey: 'idem-exp-rot' }).lean().exec(),
+    'expired record is NOT unsafely deleted by application code',
+  );
+
+  // Simulate MongoDB TTL background sweep deleting the expired document
+  await db().collection('device_idempotency_records').deleteOne({ _id: storedRotIdem._id });
+  await rejectsWithCode(rotCall(afterSweep), 'INVALID_CHALLENGE');
+
+  // 2) Individual credential revocation after TTL sweep: domain admits historical idempotent 200 (created: false)!
+  const revCall = (clockAt: Date) =>
+    revokeDeviceCredentialWithIdempotency(
+      {
+        principal: idempotentPrincipal('deviceCredentialRevoke', 'idem-exp-cred-rev'),
+        deviceId: rotDevId,
+        credentialId: initialRot.receipt.newCredentialId,
+        vehicleId: rotDev.input.vehicleId,
+        actorUserId: rotDev.input.requestedByUserId,
+        actorMembershipId: rotDev.input.requestedByMembershipId,
+        reason: 'LOST',
+      },
+      { clock: () => clockAt },
+    );
+
+  const initialCredRev = await revCall(t0);
+  assert.equal(initialCredRev.replayed, false);
+  assert.equal(initialCredRev.receipt.created, true);
+
+  await rejectsWithCode(revCall(atExpiry), 'IDEMPOTENCY_KEY_CONFLICT');
+  await db()
+    .collection('device_idempotency_records')
+    .deleteOne({ idempotencyKey: 'idem-exp-cred-rev' });
+
+  const postSweepCredRev = await revCall(afterSweep);
+  assert.equal(postSweepCredRev.replayed, false);
+  assert.equal(postSweepCredRev.receipt.created, false);
+  assert.equal(postSweepCredRev.receipt.revocationId, initialCredRev.receipt.revocationId);
+  assert.equal(postSweepCredRev.receipt.reason, 'LOST');
+
+  // 3) Compromise after TTL sweep: while COMPROMISED -> domain returns historical 200 (created: false);
+  //    once transitioned COMPROMISED -> REVOKED -> domain rejects with 409 DEVICE_REVOKED!
+  const compCall = (clockAt: Date) =>
+    compromiseDeviceWithIdempotency(
+      {
+        principal: idempotentPrincipal('deviceCompromise', 'idem-exp-comp'),
+        deviceId: rotDevId,
+        vehicleId: rotDev.input.vehicleId,
+        actorUserId: rotDev.input.requestedByUserId,
+        actorMembershipId: rotDev.input.requestedByMembershipId,
+      },
+      { clock: () => clockAt },
+    );
+
+  const initialComp = await compCall(t0);
+  assert.equal(initialComp.receipt.created, true);
+  await rejectsWithCode(compCall(atExpiry), 'IDEMPOTENCY_KEY_CONFLICT');
+  await db()
+    .collection('device_idempotency_records')
+    .deleteOne({ idempotencyKey: 'idem-exp-comp' });
+
+  const postSweepCompWhileCompromised = await compCall(afterSweep);
+  assert.equal(postSweepCompWhileCompromised.replayed, false);
+  assert.equal(postSweepCompWhileCompromised.receipt.created, false);
+  assert.equal(
+    postSweepCompWhileCompromised.receipt.compromisedAt,
+    initialComp.receipt.compromisedAt,
+  );
+
+  await db()
+    .collection('device_idempotency_records')
+    .deleteOne({ idempotencyKey: 'idem-exp-comp' });
+  await revokeDevice({
+    deviceId: rotDevId,
+    expectedVehicleId: rotDev.input.vehicleId,
+    reason: 'SECURITY_COMPROMISE',
+    actor: userActor(rotDev.input.requestedByUserId),
+    requestId: 'req-exp-comp-final-revoke',
+  });
+  await rejectsWithCode(compCall(afterSweep), 'DEVICE_REVOKED');
+});
+
+test('TKT-017 concurrent rotation races (vs individual cred revoke, vs compromise, concurrent confirmations) and lost post-commit HTTP response recovery', async () => {
+  // 1) Concurrent rotation confirmations with SAME Idempotency-Key -> one commits, one replays, 1 B created
+  const dSame = await linkedDevice();
+  const dSameId = String(dSame.deviceId);
+  const dSameCredA = String(dSame.credentialId);
+  const keyBSame = keyPair();
+  const chSame = await createDeviceCredentialRotationChallenge({
+    deviceId: dSameId,
+    vehicleId: dSame.input.vehicleId,
+    actorUserId: dSame.input.requestedByUserId,
+    actorMembershipId: dSame.input.requestedByMembershipId,
+    expectedPreviousCredentialId: dSameCredA,
+    newPublicKey: keyBSame.pem,
+  });
+  const proofsSame = signRotationProofs({
+    previousPrivateKey: dSame.key.privateKey,
+    newPrivateKey: keyBSame.privateKey,
+    previousPem: dSame.key.pem,
+    newPem: keyBSame.pem,
+    deviceId: dSameId,
+    vehicleId: dSame.input.vehicleId,
+    actorUserId: dSame.input.requestedByUserId,
+    actorMembershipId: dSame.input.requestedByMembershipId,
+    previousCredentialId: dSameCredA,
+    challengeId: chSame.challengeId,
+    challenge: chSame.challenge,
+  });
+  const [same1, same2] = await Promise.all([
+    completeDeviceCredentialRotation({
+      principal: idempotentPrincipal('deviceCredentialRotate', 'idem-rot-same-race'),
+      deviceId: dSameId,
+      vehicleId: dSame.input.vehicleId,
+      actorUserId: dSame.input.requestedByUserId,
+      actorMembershipId: dSame.input.requestedByMembershipId,
+      challengeId: chSame.challengeId,
+      challenge: chSame.challenge,
+      newPublicKey: keyBSame.pem,
+      previousSignature: proofsSame.previousSignature,
+      newSignature: proofsSame.newSignature,
+    }),
+    completeDeviceCredentialRotation({
+      principal: idempotentPrincipal('deviceCredentialRotate', 'idem-rot-same-race'),
+      deviceId: dSameId,
+      vehicleId: dSame.input.vehicleId,
+      actorUserId: dSame.input.requestedByUserId,
+      actorMembershipId: dSame.input.requestedByMembershipId,
+      challengeId: chSame.challengeId,
+      challenge: chSame.challenge,
+      newPublicKey: keyBSame.pem,
+      previousSignature: proofsSame.previousSignature,
+      newSignature: proofsSame.newSignature,
+    }),
+  ]);
+  assert.deepEqual(same1.receipt, same2.receipt);
+  assert.ok([same1.replayed, same2.replayed].includes(false));
+  assert.ok([same1.replayed, same2.replayed].includes(true));
+  assert.equal(await DeviceCredentialModel.countDocuments({ deviceId: dSame.deviceId }), 2);
+
+  // 2) Concurrent rotation confirmations with DIFFERENT Idempotency-Keys -> exactly 1 succeeds, 1 rejects
+  const dDiff = await linkedDevice();
+  const dDiffId = String(dDiff.deviceId);
+  const dDiffCredA = String(dDiff.credentialId);
+  const keyBDiff = keyPair();
+  const chDiff = await createDeviceCredentialRotationChallenge({
+    deviceId: dDiffId,
+    vehicleId: dDiff.input.vehicleId,
+    actorUserId: dDiff.input.requestedByUserId,
+    actorMembershipId: dDiff.input.requestedByMembershipId,
+    expectedPreviousCredentialId: dDiffCredA,
+    newPublicKey: keyBDiff.pem,
+  });
+  const proofsDiff = signRotationProofs({
+    previousPrivateKey: dDiff.key.privateKey,
+    newPrivateKey: keyBDiff.privateKey,
+    previousPem: dDiff.key.pem,
+    newPem: keyBDiff.pem,
+    deviceId: dDiffId,
+    vehicleId: dDiff.input.vehicleId,
+    actorUserId: dDiff.input.requestedByUserId,
+    actorMembershipId: dDiff.input.requestedByMembershipId,
+    previousCredentialId: dDiffCredA,
+    challengeId: chDiff.challengeId,
+    challenge: chDiff.challenge,
+  });
+  const diffSettled = await Promise.allSettled([
+    completeDeviceCredentialRotation({
+      principal: idempotentPrincipal('deviceCredentialRotate', 'idem-rot-diff-1'),
+      deviceId: dDiffId,
+      vehicleId: dDiff.input.vehicleId,
+      actorUserId: dDiff.input.requestedByUserId,
+      actorMembershipId: dDiff.input.requestedByMembershipId,
+      challengeId: chDiff.challengeId,
+      challenge: chDiff.challenge,
+      newPublicKey: keyBDiff.pem,
+      previousSignature: proofsDiff.previousSignature,
+      newSignature: proofsDiff.newSignature,
+    }),
+    completeDeviceCredentialRotation({
+      principal: idempotentPrincipal('deviceCredentialRotate', 'idem-rot-diff-2'),
+      deviceId: dDiffId,
+      vehicleId: dDiff.input.vehicleId,
+      actorUserId: dDiff.input.requestedByUserId,
+      actorMembershipId: dDiff.input.requestedByMembershipId,
+      challengeId: chDiff.challengeId,
+      challenge: chDiff.challenge,
+      newPublicKey: keyBDiff.pem,
+      previousSignature: proofsDiff.previousSignature,
+      newSignature: proofsDiff.newSignature,
+    }),
+  ]);
+  assert.equal(diffSettled.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.equal(diffSettled.filter((r) => r.status === 'rejected').length, 1);
+  assert.equal(await DeviceCredentialModel.countDocuments({ deviceId: dDiff.deviceId }), 2);
+
+  // 3) Rotation concurrent with individual credential revocation of A: coherent outcome (either B active or A revoked with 0 active, never >1 active)
+  const dRaceRev = await linkedDevice();
+  const dRaceRevId = String(dRaceRev.deviceId);
+  const dRaceRevCredA = String(dRaceRev.credentialId);
+  const keyBRaceRev = keyPair();
+  const chRaceRev = await createDeviceCredentialRotationChallenge({
+    deviceId: dRaceRevId,
+    vehicleId: dRaceRev.input.vehicleId,
+    actorUserId: dRaceRev.input.requestedByUserId,
+    actorMembershipId: dRaceRev.input.requestedByMembershipId,
+    expectedPreviousCredentialId: dRaceRevCredA,
+    newPublicKey: keyBRaceRev.pem,
+  });
+  const proofsRaceRev = signRotationProofs({
+    previousPrivateKey: dRaceRev.key.privateKey,
+    newPrivateKey: keyBRaceRev.privateKey,
+    previousPem: dRaceRev.key.pem,
+    newPem: keyBRaceRev.pem,
+    deviceId: dRaceRevId,
+    vehicleId: dRaceRev.input.vehicleId,
+    actorUserId: dRaceRev.input.requestedByUserId,
+    actorMembershipId: dRaceRev.input.requestedByMembershipId,
+    previousCredentialId: dRaceRevCredA,
+    challengeId: chRaceRev.challengeId,
+    challenge: chRaceRev.challenge,
+  });
+  const [rotVsCredRev, credRevVsRot] = await Promise.allSettled([
+    completeDeviceCredentialRotation({
+      principal: idempotentPrincipal('deviceCredentialRotate', 'idem-race-rot-vs-cred'),
+      deviceId: dRaceRevId,
+      vehicleId: dRaceRev.input.vehicleId,
+      actorUserId: dRaceRev.input.requestedByUserId,
+      actorMembershipId: dRaceRev.input.requestedByMembershipId,
+      challengeId: chRaceRev.challengeId,
+      challenge: chRaceRev.challenge,
+      newPublicKey: keyBRaceRev.pem,
+      previousSignature: proofsRaceRev.previousSignature,
+      newSignature: proofsRaceRev.newSignature,
+    }),
+    revokeDeviceCredentialWithIdempotency({
+      principal: idempotentPrincipal('deviceCredentialRevoke', 'idem-race-cred-vs-rot'),
+      deviceId: dRaceRevId,
+      credentialId: dRaceRevCredA,
+      vehicleId: dRaceRev.input.vehicleId,
+      actorUserId: dRaceRev.input.requestedByUserId,
+      actorMembershipId: dRaceRev.input.requestedByMembershipId,
+      reason: 'LOST',
+    }),
+  ]);
+  assert.equal(credRevVsRot.status, 'fulfilled');
+  const postRaceRevState = await getInternalDeviceById(dRaceRevId);
+  assert.ok(postRaceRevState);
+  if (rotVsCredRev.status === 'fulfilled') {
+    // Rotation committed first -> credRevVsRot ran on historical A without revoking B!
+    assert.equal(postRaceRevState.operational, true);
+    assert.equal(
+      postRaceRevState.credential?.credentialId,
+      rotVsCredRev.value.receipt.newCredentialId,
+    );
+    assert.equal(credRevVsRot.value.receipt.reason, 'CREDENTIAL_ROTATED');
+  } else {
+    // Individual revocation committed first -> rotation rejected cleanly and device is non-operational!
+    assert.equal(postRaceRevState.operational, false);
+    assert.equal(await findEffectiveDeviceBinding(dRaceRevId), null);
+  }
+
+  // 4) Rotation concurrent with device COMPROMISED declaration -> always ends COMPROMISED with zero active credentials and zero binding!
+  const dRaceComp = await linkedDevice();
+  const dRaceCompId = String(dRaceComp.deviceId);
+  const dRaceCompCredA = String(dRaceComp.credentialId);
+  const keyBRaceComp = keyPair();
+  const chRaceComp = await createDeviceCredentialRotationChallenge({
+    deviceId: dRaceCompId,
+    vehicleId: dRaceComp.input.vehicleId,
+    actorUserId: dRaceComp.input.requestedByUserId,
+    actorMembershipId: dRaceComp.input.requestedByMembershipId,
+    expectedPreviousCredentialId: dRaceCompCredA,
+    newPublicKey: keyBRaceComp.pem,
+  });
+  const proofsRaceComp = signRotationProofs({
+    previousPrivateKey: dRaceComp.key.privateKey,
+    newPrivateKey: keyBRaceComp.privateKey,
+    previousPem: dRaceComp.key.pem,
+    newPem: keyBRaceComp.pem,
+    deviceId: dRaceCompId,
+    vehicleId: dRaceComp.input.vehicleId,
+    actorUserId: dRaceComp.input.requestedByUserId,
+    actorMembershipId: dRaceComp.input.requestedByMembershipId,
+    previousCredentialId: dRaceCompCredA,
+    challengeId: chRaceComp.challengeId,
+    challenge: chRaceComp.challenge,
+  });
+  const [, compVsRot] = await Promise.allSettled([
+    completeDeviceCredentialRotation({
+      principal: idempotentPrincipal('deviceCredentialRotate', 'idem-race-rot-vs-comp'),
+      deviceId: dRaceCompId,
+      vehicleId: dRaceComp.input.vehicleId,
+      actorUserId: dRaceComp.input.requestedByUserId,
+      actorMembershipId: dRaceComp.input.requestedByMembershipId,
+      challengeId: chRaceComp.challengeId,
+      challenge: chRaceComp.challenge,
+      newPublicKey: keyBRaceComp.pem,
+      previousSignature: proofsRaceComp.previousSignature,
+      newSignature: proofsRaceComp.newSignature,
+    }),
+    compromiseDeviceWithIdempotency({
+      principal: idempotentPrincipal('deviceCompromise', 'idem-race-comp-vs-rot'),
+      deviceId: dRaceCompId,
+      vehicleId: dRaceComp.input.vehicleId,
+      actorUserId: dRaceComp.input.requestedByUserId,
+      actorMembershipId: dRaceComp.input.requestedByMembershipId,
+    }),
+  ]);
+  assert.equal(compVsRot.status, 'fulfilled');
+  const postRaceCompState = await getInternalDeviceById(dRaceCompId);
+  assert.equal(postRaceCompState?.status, 'COMPROMISED');
+  assert.equal(postRaceCompState?.operational, false);
+  assert.equal(
+    await DeviceCredentialModel.countDocuments({ deviceId: dRaceComp.deviceId, status: 'ACTIVE' }),
+    0,
+  );
+  assert.equal(await findEffectiveDeviceBinding(dRaceCompId), null);
+
+  // 5) Lost HTTP response post-commit on credential rotation: explicit retry with fresh x-nonce + same Idempotency-Key recovers exact receipt
+  const deps = setupDeviceTestAuth();
+  const app = createApp({
+    internalAuth: {
+      ...deps.internalAuth!,
+      nonces: new MongoNonceStore(db()),
+    },
+  });
+  await app.ready();
+  try {
+    const dLost = await linkedDevice();
+    const dLostId = String(dLost.deviceId);
+    const dLostCredA = String(dLost.credentialId);
+    const keyBLost = keyPair();
+    const chLost = await createDeviceCredentialRotationChallenge({
+      deviceId: dLostId,
+      vehicleId: dLost.input.vehicleId,
+      actorUserId: dLost.input.requestedByUserId,
+      actorMembershipId: dLost.input.requestedByMembershipId,
+      expectedPreviousCredentialId: dLostCredA,
+      newPublicKey: keyBLost.pem,
+    });
+    const proofsLost = signRotationProofs({
+      previousPrivateKey: dLost.key.privateKey,
+      newPrivateKey: keyBLost.privateKey,
+      previousPem: dLost.key.pem,
+      newPem: keyBLost.pem,
+      deviceId: dLostId,
+      vehicleId: dLost.input.vehicleId,
+      actorUserId: dLost.input.requestedByUserId,
+      actorMembershipId: dLost.input.requestedByMembershipId,
+      previousCredentialId: dLostCredA,
+      challengeId: chLost.challengeId,
+      challenge: chLost.challenge,
+    });
+    const rotPath = `/internal/devices/${dLostId}/credentials/rotate`;
+    const rotBuf = Buffer.from(
+      JSON.stringify({
+        vehicleId: dLost.input.vehicleId,
+        userId: dLost.input.requestedByUserId,
+        membershipId: dLost.input.requestedByMembershipId,
+        challengeId: chLost.challengeId,
+        challenge: chLost.challenge,
+        newPublicKey: keyBLost.pem,
+        previousSignature: proofsLost.previousSignature,
+        newSignature: proofsLost.newSignature,
+      }),
+      'utf8',
+    );
+    // First call commits in MongoDB, caller "drops" the response payload
+    const firstHttpRot = await app.inject({
+      method: 'POST',
+      url: rotPath,
+      headers: v2Headers(rotBuf, 'POST', rotPath, 'vehicle-service', 'idem-lost-http-rot'),
+      payload: rotBuf,
+    });
+    assert.equal(firstHttpRot.statusCode, 200);
+    // Explicit retry with NEW transport nonce and SAME Idempotency-Key recovers the committed receipt
+    const recoveredHttpRot = await app.inject({
+      method: 'POST',
+      url: rotPath,
+      headers: v2Headers(rotBuf, 'POST', rotPath, 'vehicle-service', 'idem-lost-http-rot'),
+      payload: rotBuf,
+    });
+    assert.equal(recoveredHttpRot.statusCode, 200);
+    assert.equal(recoveredHttpRot.json().replayed, true);
+    assert.deepEqual(recoveredHttpRot.json().receipt, firstHttpRot.json().receipt);
+  } finally {
+    await app.close();
+  }
+});
+
+test('TKT-017 revocation referential integrity: service, preflight, and postflight fail closed on missing, duplicated, or cross-referenced revocationIds without mutating records', async () => {
+  const currentDb = db();
+  const d1 = await linkedDevice();
+  const d2 = await linkedDevice();
+
+  // Rotate d1 A -> B so d1 has a legitimately revoked credential A
+  const d1Id = String(d1.deviceId);
+  const d1CredA = String(d1.credentialId);
+  const keyB = keyPair();
+  const ch = await createDeviceCredentialRotationChallenge({
+    deviceId: d1Id,
+    vehicleId: d1.input.vehicleId,
+    actorUserId: d1.input.requestedByUserId,
+    actorMembershipId: d1.input.requestedByMembershipId,
+    expectedPreviousCredentialId: d1CredA,
+    newPublicKey: keyB.pem,
+  });
+  const proofs = signRotationProofs({
+    previousPrivateKey: d1.key.privateKey,
+    newPrivateKey: keyB.privateKey,
+    previousPem: d1.key.pem,
+    newPem: keyB.pem,
+    deviceId: d1Id,
+    vehicleId: d1.input.vehicleId,
+    actorUserId: d1.input.requestedByUserId,
+    actorMembershipId: d1.input.requestedByMembershipId,
+    previousCredentialId: d1CredA,
+    challengeId: ch.challengeId,
+    challenge: ch.challenge,
+  });
+  const rot = await completeDeviceCredentialRotation({
+    principal: idempotentPrincipal('deviceCredentialRotate', 'idem-ref-integrity'),
+    deviceId: d1Id,
+    vehicleId: d1.input.vehicleId,
+    actorUserId: d1.input.requestedByUserId,
+    actorMembershipId: d1.input.requestedByMembershipId,
+    challengeId: ch.challengeId,
+    challenge: ch.challenge,
+    newPublicKey: keyB.pem,
+    previousSignature: proofs.previousSignature,
+    newSignature: proofs.newSignature,
+  });
+  const validRevId = new Types.ObjectId(rot.receipt.revocationId);
+
+  // Case 1: Credential references a non-existent revocationId
+  const missingRevId = new Types.ObjectId();
+  await currentDb
+    .collection('device_credentials')
+    .updateOne({ _id: d1.credentialId }, { $set: { revocationId: missingRevId } });
+
+  const preflightMissing = await inspectDeviceMigrationPreflight(currentDb);
+  assert.equal(preflightMissing.canMigrateSafely, false);
+  assert.ok(preflightMissing.inconsistentStateDeviceIds.includes(d1Id));
+  assert.ok(preflightMissing.inconsistentRevocationIds.includes(String(missingRevId)));
+  await assert.rejects(
+    () => inspectDeviceMigrationPostflight(currentDb),
+    DeviceMigrationBlockedError,
+  );
+  await rejectsWithCode(getInternalDeviceById(d1Id), 'INCONSISTENT_DEVICE_STATE');
+  await rejectsWithCode(
+    revokeDeviceCredentialWithIdempotency({
+      principal: idempotentPrincipal('deviceCredentialRevoke', 'idem-ref-missing'),
+      deviceId: d1Id,
+      credentialId: d1CredA,
+      vehicleId: d1.input.vehicleId,
+      actorUserId: d1.input.requestedByUserId,
+      actorMembershipId: d1.input.requestedByMembershipId,
+      reason: 'LOST',
+    }),
+    'INCONSISTENT_DEVICE_STATE',
+  );
+
+  // Case 2: Credential references an existing revocation event belonging to ANOTHER credentialId / deviceId
+  const d2CredRev = await revokeDeviceCredential({
+    deviceId: String(d2.deviceId),
+    credentialId: String(d2.credentialId),
+    expectedVehicleId: d2.input.vehicleId,
+    reason: 'LOST',
+    actor: userActor(d2.input.requestedByUserId),
+    requestId: 'req-d2-cred-rev',
+  });
+  // Drop unique index temporarily only to simulate legacy/corrupted duplicate or cross-reference on disk
+  await currentDb
+    .collection('device_credentials')
+    .dropIndex('device_credential_revocation_id_unique');
+  await currentDb
+    .collection('device_credentials')
+    .updateOne({ _id: d1.credentialId }, { $set: { revocationId: d2CredRev.revocation._id } });
+
+  const snapshotCorruptedCred = await currentDb
+    .collection('device_credentials')
+    .findOne({ _id: d1.credentialId });
+
+  const preflightCross = await inspectDeviceMigrationPreflight(currentDb);
+  assert.equal(preflightCross.canMigrateSafely, false);
+  assert.ok(preflightCross.inconsistentStateDeviceIds.includes(d1Id));
+  assert.ok(preflightCross.inconsistentStateDeviceIds.includes(String(d2.deviceId)));
+  await assert.rejects(
+    () => applyDeviceFoundationMigration(currentDb),
+    DeviceMigrationBlockedError,
+  );
+  await assert.rejects(
+    () => inspectDeviceMigrationPostflight(currentDb),
+    DeviceMigrationBlockedError,
+  );
+  // Neither preflight, apply, nor postflight invented or auto-repaired the corrupted document
+  assert.deepEqual(
+    await currentDb.collection('device_credentials').findOne({ _id: d1.credentialId }),
+    snapshotCorruptedCred,
+  );
+
+  // Restore clean reference and index so database state is healthy again
+  await currentDb
+    .collection('device_credentials')
+    .updateOne({ _id: d1.credentialId }, { $set: { revocationId: validRevId } });
+  await applyDeviceFoundationMigration(currentDb);
+  const restoredPostflight = await inspectDeviceMigrationPostflight(currentDb);
+  assert.equal(restoredPostflight.canMigrateSafely, true);
 });

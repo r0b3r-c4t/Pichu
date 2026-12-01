@@ -15,6 +15,10 @@ import {
   internalVehicleArchiveRequestSchema,
   internalVehicleCreateRequestSchema,
   internalVehicleDeviceChallengeRequestSchema,
+  internalVehicleDeviceCompromiseRequestSchema,
+  internalVehicleDeviceCredentialRevokeRequestSchema,
+  internalVehicleDeviceCredentialRotateChallengeRequestSchema,
+  internalVehicleDeviceCredentialRotateRequestSchema,
   internalVehicleDeviceLinkCompletionRequestSchema,
   internalVehicleDeviceMetadataUpdateRequestSchema,
   internalVehicleDeviceRegistrationRequestSchema,
@@ -28,9 +32,14 @@ import {
   membershipStatusSchema,
   receivedInvitationViewSchema,
   vehicleDeviceChallengeResponseSchema,
+  vehicleDeviceCompromiseResponseSchema,
+  vehicleDeviceCredentialRevokeResponseSchema,
+  vehicleDeviceCredentialRotateChallengeResponseSchema,
+  vehicleDeviceCredentialRotateResponseSchema,
   vehicleDeviceLinkResponseSchema,
   vehicleDeviceMetadataUpdateResponseSchema,
   vehicleDeviceRegistrationResponseSchema,
+  vehicleDeviceRevocationListResponseSchema,
   vehicleDeviceRevokeResponseSchema,
 } from '@pichu/contracts';
 import {
@@ -98,6 +107,31 @@ const document = {
     },
     '/vehicles/{vehicleId}/devices/{deviceId}/revoke': {
       post: { summary: 'Revocar dispositivo irreversiblemente' },
+    },
+    '/vehicles/{vehicleId}/devices/{deviceId}/credentials/{credentialId}/revoke': {
+      post: {
+        summary: 'Revocar credencial individual de un dispositivo (OWNER canónico, idempotente)',
+      },
+    },
+    '/vehicles/{vehicleId}/devices/{deviceId}/credentials/rotate/challenge': {
+      post: { summary: 'Emitir desafío criptográfico de rotación de credencial (OWNER canónico)' },
+    },
+    '/vehicles/{vehicleId}/devices/{deviceId}/credentials/rotate': {
+      post: {
+        summary:
+          'Confirmar rotación criptográfica con doble firma Ed25519 (OWNER canónico, idempotente)',
+      },
+    },
+    '/vehicles/{vehicleId}/devices/{deviceId}/compromise': {
+      post: {
+        summary: 'Declarar incidente de seguridad COMPROMISED (OWNER canónico, idempotente)',
+      },
+    },
+    '/vehicles/{vehicleId}/devices/{deviceId}/revocations': {
+      get: {
+        summary:
+          'Listar historial de revocaciones del dispositivo por keyset (solo OWNER canónico)',
+      },
     },
   },
 };
@@ -775,6 +809,7 @@ const deviceDetailExample = {
   createdAt: '2026-11-26T12:00:00.000Z',
   updatedAt: '2026-11-26T12:00:00.000Z',
   linkedAt: null,
+  compromisedAt: null,
   revokedAt: null,
   revocationReason: null,
 };
@@ -1016,6 +1051,271 @@ paths['/vehicles/{vehicleId}/devices/{deviceId}/revoke'].post.responses = {
   403: deviceForbidden,
   404: deviceNotFound,
   409: deviceConflict,
+  503: upstreamUnavailable,
+  504: upstreamTimeout,
+};
+
+const idempotencyConflictError = domainError(
+  'Idempotency-Key reused by the same actor with different operation context or payload',
+  'IDEMPOTENCY_KEY_CONFLICT',
+  'Idempotency-Key was already used with a different request context or payload',
+);
+const idempotencyHeaderParam = {
+  name: 'Idempotency-Key',
+  in: 'header',
+  required: true,
+  description: 'Clave de idempotencia autenticada (pichu-s2s-v2), retención inicial de 24 horas',
+  schema: { type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_-]{1,128}$' },
+};
+
+const credRevokePath = '/vehicles/{vehicleId}/devices/{deviceId}/credentials/{credentialId}/revoke';
+paths[credRevokePath].post.parameters = [
+  ...(paths[credRevokePath].post.parameters as unknown[]),
+  idempotencyHeaderParam,
+];
+paths[credRevokePath].post.requestBody = jsonRequestBody(
+  internalVehicleDeviceCredentialRevokeRequestSchema,
+  { userId: actorUserIdExample, reason: 'LOST' },
+);
+paths[credRevokePath].post.responses = {
+  200: result(
+    'Individual credential revoked (or historical receipt returned alongside live currentDevice)',
+    vehicleDeviceCredentialRevokeResponseSchema,
+    {
+      deviceId: deviceDetailExample.deviceId,
+      credentialId: deviceDetailExample.credential.credentialId,
+      replayed: false,
+      receipt: {
+        operation: 'CREDENTIAL_REVOCATION',
+        deviceId: deviceDetailExample.deviceId,
+        vehicleId: vehicleExample.id,
+        credentialId: deviceDetailExample.credential.credentialId,
+        keyId: deviceDetailExample.credential.keyId,
+        fingerprint: deviceDetailExample.credential.fingerprint,
+        status: 'REVOKED',
+        revocationId: '507f1f77bcf86cd799439020',
+        revocationTargetType: 'CREDENTIAL',
+        reason: 'LOST',
+        actorType: 'USER',
+        revokedAt: '2026-11-26T12:10:00.000Z',
+        created: true,
+      },
+      currentDevice: {
+        ...deviceDetailExample,
+        status: 'ACTIVE',
+        operational: false,
+        linkedAt: '2026-11-26T12:02:00.000Z',
+        credential: {
+          ...deviceDetailExample.credential,
+          status: 'REVOKED',
+          usable: false,
+          revokedAt: '2026-11-26T12:10:00.000Z',
+        },
+      },
+      message: 'Device credential revoked',
+      requestId: 'request-1',
+    },
+  ),
+  400: vehicleValidationError,
+  401: error,
+  403: vehicleOwnerOnly,
+  404: deviceNotFound,
+  409: idempotencyConflictError,
+  503: upstreamUnavailable,
+  504: upstreamTimeout,
+};
+
+const rotateChallengePath = '/vehicles/{vehicleId}/devices/{deviceId}/credentials/rotate/challenge';
+paths[rotateChallengePath].post.requestBody = jsonRequestBody(
+  internalVehicleDeviceCredentialRotateChallengeRequestSchema,
+  {
+    userId: actorUserIdExample,
+    newPublicKey:
+      '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAz6X6qB+W5h4c6r5lP8X2V9s7t0M1n3k4j5h6g7f8e9d=\n-----END PUBLIC KEY-----',
+  },
+);
+paths[rotateChallengePath].post.responses = {
+  201: result(
+    'Single-use credential rotation challenge issued without revoking or activating keys',
+    vehicleDeviceCredentialRotateChallengeResponseSchema,
+    {
+      challengeId: '507f1f77bcf86cd799439021',
+      status: 'ACTIVE',
+      message: 'Device credential rotation challenge issued',
+      data: {
+        protocol: 'pichu-device-cred-rotate-v1',
+        challengeId: '507f1f77bcf86cd799439021',
+        deviceId: deviceDetailExample.deviceId,
+        vehicleId: vehicleExample.id,
+        actorUserId: actorUserIdExample,
+        actorMembershipId: membershipExample.membershipId,
+        previousCredentialId: deviceDetailExample.credential.credentialId,
+        previousFingerprint: deviceDetailExample.credential.fingerprint,
+        newFingerprint: `sha256:${'b'.repeat(64)}`,
+        challenge: deviceChallengeExample.challenge,
+        expiresAt: '2026-11-26T12:05:00.000Z',
+      },
+      requestId: 'request-1',
+    },
+  ),
+  400: vehicleValidationError,
+  401: error,
+  403: vehicleOwnerOnly,
+  404: deviceNotFound,
+  409: deviceConflict,
+  503: upstreamUnavailable,
+  504: upstreamTimeout,
+};
+
+const rotatePath = '/vehicles/{vehicleId}/devices/{deviceId}/credentials/rotate';
+paths[rotatePath].post.parameters = [
+  ...(paths[rotatePath].post.parameters as unknown[]),
+  idempotencyHeaderParam,
+];
+paths[rotatePath].post.requestBody = jsonRequestBody(
+  internalVehicleDeviceCredentialRotateRequestSchema,
+  {
+    userId: actorUserIdExample,
+    challengeId: '507f1f77bcf86cd799439021',
+    challenge: deviceChallengeExample.challenge,
+    newPublicKey:
+      '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAz6X6qB+W5h4c6r5lP8X2V9s7t0M1n3k4j5h6g7f8e9d=\n-----END PUBLIC KEY-----',
+    previousSignature:
+      'pobMhCedEBz-1oaWKnuirWj96o5UNkmbADvBNgNkBiI-x3RD1u0PzJ-TVXsE1P0h4udxA0izS_3vUtn4DeYpDw',
+    newSignature:
+      'pobMhCedEBz-1oaWKnuirWj96o5UNkmbADvBNgNkBiI-x3RD1u0PzJ-TVXsE1P0h4udxA0izS_3vUtn4DeYpDw',
+  },
+);
+paths[rotatePath].post.responses = {
+  200: result(
+    'Credential rotation confirmed atomically (or immutable receipt replayed with live currentDevice)',
+    vehicleDeviceCredentialRotateResponseSchema,
+    {
+      deviceId: deviceDetailExample.deviceId,
+      replayed: false,
+      receipt: {
+        operation: 'CREDENTIAL_ROTATION',
+        deviceId: deviceDetailExample.deviceId,
+        vehicleId: vehicleExample.id,
+        previousCredentialId: deviceDetailExample.credential.credentialId,
+        previousKeyId: deviceDetailExample.credential.keyId,
+        previousFingerprint: deviceDetailExample.credential.fingerprint,
+        revocationId: '507f1f77bcf86cd799439022',
+        revocationReason: 'CREDENTIAL_ROTATED',
+        newCredentialId: '507f1f77bcf86cd799439023',
+        newKeyId: 'dk_BBBBBBBBBBBBBBBBBBBBBB',
+        newFingerprint: `sha256:${'b'.repeat(64)}`,
+        rotatedAt: '2026-11-26T12:04:00.000Z',
+      },
+      currentDevice: {
+        ...deviceDetailExample,
+        status: 'ACTIVE',
+        operational: true,
+        linkedAt: '2026-11-26T12:02:00.000Z',
+        credential: {
+          ...deviceDetailExample.credential,
+          credentialId: '507f1f77bcf86cd799439023',
+          keyId: 'dk_BBBBBBBBBBBBBBBBBBBBBB',
+          fingerprint: `sha256:${'b'.repeat(64)}`,
+        },
+      },
+      message: 'Device credential rotated',
+      requestId: 'request-1',
+    },
+  ),
+  400: vehicleValidationError,
+  401: error,
+  403: vehicleOwnerOnly,
+  404: deviceNotFound,
+  409: idempotencyConflictError,
+  503: upstreamUnavailable,
+  504: upstreamTimeout,
+};
+
+const compromisePath = '/vehicles/{vehicleId}/devices/{deviceId}/compromise';
+paths[compromisePath].post.parameters = [
+  ...(paths[compromisePath].post.parameters as unknown[]),
+  idempotencyHeaderParam,
+];
+paths[compromisePath].post.requestBody = jsonRequestBody(
+  internalVehicleDeviceCompromiseRequestSchema,
+  { userId: actorUserIdExample },
+);
+paths[compromisePath].post.responses = {
+  200: result(
+    'Device transitioned to COMPROMISED with frozen metadata and revoked active credential',
+    vehicleDeviceCompromiseResponseSchema,
+    {
+      deviceId: deviceDetailExample.deviceId,
+      replayed: false,
+      receipt: {
+        operation: 'DEVICE_COMPROMISE',
+        deviceId: deviceDetailExample.deviceId,
+        vehicleId: vehicleExample.id,
+        compromisedAt: '2026-11-26T12:06:00.000Z',
+        credentialRevocationId: '507f1f77bcf86cd799439024',
+        revokedCredentialId: deviceDetailExample.credential.credentialId,
+        created: true,
+      },
+      currentDevice: {
+        ...deviceDetailExample,
+        status: 'COMPROMISED',
+        operational: false,
+        linkedAt: '2026-11-26T12:02:00.000Z',
+        compromisedAt: '2026-11-26T12:06:00.000Z',
+        credential: {
+          ...deviceDetailExample.credential,
+          status: 'REVOKED',
+          usable: false,
+          revokedAt: '2026-11-26T12:06:00.000Z',
+        },
+      },
+      message: 'Device marked as compromised',
+      requestId: 'request-1',
+    },
+  ),
+  400: vehicleValidationError,
+  401: error,
+  403: vehicleOwnerOnly,
+  404: deviceNotFound,
+  409: idempotencyConflictError,
+  503: upstreamUnavailable,
+  504: upstreamTimeout,
+};
+
+const revocationsPath = '/vehicles/{vehicleId}/devices/{deviceId}/revocations';
+paths[revocationsPath].get.parameters = [
+  ...(paths[revocationsPath].get.parameters as unknown[]),
+  userIdQuery,
+  ...pageQuery,
+];
+paths[revocationsPath].get.responses = {
+  200: result(
+    'OWNER-only revocation history ordered by revokedAt DESC, _id DESC',
+    vehicleDeviceRevocationListResponseSchema,
+    {
+      revocations: [
+        {
+          revocationId: '507f1f77bcf86cd799439022',
+          targetType: 'CREDENTIAL',
+          deviceId: deviceDetailExample.deviceId,
+          vehicleId: vehicleExample.id,
+          credentialId: deviceDetailExample.credential.credentialId,
+          fingerprint: deviceDetailExample.credential.fingerprint,
+          reason: 'CREDENTIAL_ROTATED',
+          actorType: 'USER',
+          revokedAt: '2026-11-26T12:04:00.000Z',
+          createdAt: '2026-11-26T12:04:00.000Z',
+        },
+      ],
+      page: { nextCursor: null },
+      requestId: 'request-1',
+    },
+  ),
+  400: vehicleValidationError,
+  401: error,
+  403: vehicleOwnerOnly,
+  404: deviceNotFound,
   503: upstreamUnavailable,
   504: upstreamTimeout,
 };

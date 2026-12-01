@@ -638,7 +638,246 @@ async function main() {
     assert.equal(patchPayload.data.metadata.name, 'Sunroof Primary Module');
     assert.equal(patchPayload.data.metadata.manufacturer, null);
 
-    // 5. Revocación administrativa por OWNER (estado terminal REVOKED)
+    // 5. TKT-017: Rotación criptográfica A -> B con doble firma Ed25519 (pichu-device-cred-rotate-v1),
+    //    reintentos explícitos con nuevo x-nonce y misma Idempotency-Key, revocación histórica de A,
+    //    COMPROMISED -> REVOKED, e historial OWNER-only sobre HTTPS real.
+    const credAId = registerPayload.data.credential.credentialId;
+    const rotatedKeyPair = generateKeyPairSync('ed25519');
+    const rotatedPublicKeyPem = rotatedKeyPair.publicKey
+      .export({ type: 'spki', format: 'pem' })
+      .toString();
+
+    const rotChalRes = await fetch(
+      `${gateway}/api/vehicles/${vehicleId}/devices/${deviceId}/credentials/rotate/challenge`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userJwt}`,
+          'content-type': 'application/json',
+          'x-request-id': 'gateway-https-rot-challenge',
+        },
+        body: JSON.stringify({ newPublicKey: rotatedPublicKeyPem }),
+      },
+    );
+    assert.equal(rotChalRes.status, 201);
+    const rotChalPayload = (await rotChalRes.json()) as {
+      data: {
+        protocol: string;
+        challengeId: string;
+        deviceId: string;
+        vehicleId: string;
+        actorUserId: string;
+        actorMembershipId: string;
+        previousCredentialId: string;
+        previousFingerprint: string;
+        newFingerprint: string;
+        challenge: string;
+        expiresAt: string;
+      };
+    };
+    assert.equal(rotChalPayload.data.protocol, 'pichu-device-cred-rotate-v1');
+    assert.equal(rotChalPayload.data.previousCredentialId, credAId);
+    const storedRotChallenge = await deviceDb
+      .collection('device_rotation_challenges')
+      .findOne({ _id: new mongoose.Types.ObjectId(rotChalPayload.data.challengeId) });
+    assert.ok(storedRotChallenge?.challengeHash);
+    assert.equal(storedRotChallenge && 'challenge' in storedRotChallenge, false);
+
+    const buildRotMessage = (role: string) =>
+      [
+        rotChalPayload.data.protocol,
+        role,
+        rotChalPayload.data.deviceId,
+        rotChalPayload.data.vehicleId,
+        rotChalPayload.data.actorUserId,
+        rotChalPayload.data.actorMembershipId,
+        rotChalPayload.data.previousCredentialId,
+        rotChalPayload.data.previousFingerprint,
+        rotChalPayload.data.newFingerprint,
+        rotChalPayload.data.challengeId,
+        rotChalPayload.data.challenge,
+      ].join('\n');
+
+    const previousSignature = signDetached(
+      null,
+      Buffer.from(buildRotMessage('continuity-previous-credential'), 'utf8'),
+      deviceKeyPair.privateKey,
+    ).toString('base64url');
+    const newSignature = signDetached(
+      null,
+      Buffer.from(buildRotMessage('possession-new-credential'), 'utf8'),
+      rotatedKeyPair.privateKey,
+    ).toString('base64url');
+
+    const rotatePayloadBody = {
+      challengeId: rotChalPayload.data.challengeId,
+      challenge: rotChalPayload.data.challenge,
+      newPublicKey: rotatedPublicKeyPem,
+      previousSignature,
+      newSignature,
+    };
+
+    const rotRes = await fetch(
+      `${gateway}/api/vehicles/${vehicleId}/devices/${deviceId}/credentials/rotate`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userJwt}`,
+          'content-type': 'application/json',
+          'idempotency-key': 'idem-https-rot-ab',
+          'x-request-id': 'gateway-https-rot-confirm',
+        },
+        body: JSON.stringify(rotatePayloadBody),
+      },
+    );
+    assert.equal(rotRes.status, 200);
+    const rotBody = (await rotRes.json()) as {
+      replayed: boolean;
+      receipt: {
+        previousCredentialId: string;
+        newCredentialId: string;
+        revocationReason: string;
+      };
+      currentDevice: {
+        status: string;
+        operational: boolean;
+        credential: { credentialId: string; status: string; usable: boolean; expiresAt: null };
+      };
+    };
+    assert.equal(rotBody.replayed, false);
+    assert.equal(rotBody.receipt.previousCredentialId, credAId);
+    assert.equal(rotBody.receipt.revocationReason, 'CREDENTIAL_ROTATED');
+    assert.equal(rotBody.currentDevice.status, 'ACTIVE');
+    assert.equal(rotBody.currentDevice.operational, true);
+    assert.equal(rotBody.currentDevice.credential.expiresAt, null);
+    const credBId = rotBody.receipt.newCredentialId;
+    assert.notEqual(credBId, credAId);
+
+    // Reintento explícito #1 sobre HTTPS real: mismo Idempotency-Key + nuevo x-nonce en cada salto
+    const noncesBeforeRotReplay = await deviceDb
+      .collection(NONCE_COLLECTION)
+      .countDocuments({ sender: 'vehicle-service', audience: 'device-service' });
+    const rotReplay1 = await fetch(
+      `${gateway}/api/vehicles/${vehicleId}/devices/${deviceId}/credentials/rotate`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userJwt}`,
+          'content-type': 'application/json',
+          'idempotency-key': 'idem-https-rot-ab',
+          'x-request-id': 'gateway-https-rot-replay-1',
+        },
+        body: JSON.stringify(rotatePayloadBody),
+      },
+    );
+    assert.equal(rotReplay1.status, 200);
+    const rotReplay1Body = (await rotReplay1.json()) as {
+      replayed: boolean;
+      receipt: { newCredentialId: string };
+      currentDevice: { status: string };
+    };
+    assert.equal(rotReplay1Body.replayed, true);
+    assert.equal(rotReplay1Body.receipt.newCredentialId, credBId);
+    assert.equal(rotReplay1Body.currentDevice.status, 'ACTIVE');
+    const noncesAfterRotReplay = await deviceDb
+      .collection(NONCE_COLLECTION)
+      .countDocuments({ sender: 'vehicle-service', audience: 'device-service' });
+    assert.equal(noncesAfterRotReplay, noncesBeforeRotReplay + 1);
+
+    // Reutilización de la misma Idempotency-Key en otra operación -> 409 IDEMPOTENCY_KEY_CONFLICT
+    const idemConflictRes = await fetch(
+      `${gateway}/api/vehicles/${vehicleId}/devices/${deviceId}/compromise`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userJwt}`,
+          'idempotency-key': 'idem-https-rot-ab',
+          'x-request-id': 'gateway-https-idem-conflict',
+        },
+      },
+    );
+    assert.equal(idemConflictRes.status, 409);
+    assert.equal(
+      ((await idemConflictRes.json()) as { error: string }).error,
+      'IDEMPOTENCY_KEY_CONFLICT',
+    );
+
+    // Revocar repetidamente la credencial histórica A conserva CREDENTIAL_ROTATED y NO revoca B
+    const histCredRevRes = await fetch(
+      `${gateway}/api/vehicles/${vehicleId}/devices/${deviceId}/credentials/${credAId}/revoke`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userJwt}`,
+          'content-type': 'application/json',
+          'idempotency-key': 'idem-https-hist-rev-a',
+          'x-request-id': 'gateway-https-hist-cred-rev',
+        },
+        body: JSON.stringify({ reason: 'ADMINISTRATIVE' }),
+      },
+    );
+    assert.equal(histCredRevRes.status, 200);
+    const histCredRevBody = (await histCredRevRes.json()) as {
+      receipt: { created: boolean; reason: string; credentialId: string };
+      currentDevice: { operational: boolean; credential: { credentialId: string; status: string } };
+    };
+    assert.equal(histCredRevBody.receipt.created, false);
+    assert.equal(histCredRevBody.receipt.reason, 'CREDENTIAL_ROTATED');
+    assert.equal(histCredRevBody.currentDevice.operational, true);
+    assert.equal(histCredRevBody.currentDevice.credential.credentialId, credBId);
+    assert.equal(histCredRevBody.currentDevice.credential.status, 'ACTIVE');
+
+    // Declaración de incidente COMPROMISED: revoca B con SECURITY_COMPROMISE y congela dispositivo
+    const compRes = await fetch(
+      `${gateway}/api/vehicles/${vehicleId}/devices/${deviceId}/compromise`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userJwt}`,
+          'idempotency-key': 'idem-https-comp-01',
+          'x-request-id': 'gateway-https-compromise',
+        },
+      },
+    );
+    assert.equal(compRes.status, 200);
+    const compBody = (await compRes.json()) as {
+      replayed: boolean;
+      receipt: { compromisedAt: string; revokedCredentialId: string | null; created: boolean };
+      currentDevice: { status: string; operational: boolean; compromisedAt: string | null };
+    };
+    assert.equal(compBody.replayed, false);
+    assert.equal(compBody.receipt.created, true);
+    assert.equal(compBody.receipt.revokedCredentialId, credBId);
+    assert.equal(compBody.currentDevice.status, 'COMPROMISED');
+    assert.equal(compBody.currentDevice.operational, false);
+    assert.equal(compBody.currentDevice.compromisedAt, compBody.receipt.compromisedAt);
+
+    // Reintento de la rotación A -> B tras COMPROMISED: devuelve recibo histórico + estado vivo COMPROMISED
+    const rotReplayAfterComp = await fetch(
+      `${gateway}/api/vehicles/${vehicleId}/devices/${deviceId}/credentials/rotate`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userJwt}`,
+          'content-type': 'application/json',
+          'idempotency-key': 'idem-https-rot-ab',
+          'x-request-id': 'gateway-https-rot-replay-2',
+        },
+        body: JSON.stringify(rotatePayloadBody),
+      },
+    );
+    assert.equal(rotReplayAfterComp.status, 200);
+    const rotReplayAfterCompBody = (await rotReplayAfterComp.json()) as {
+      replayed: boolean;
+      receipt: { newCredentialId: string };
+      currentDevice: { status: string; operational: boolean };
+    };
+    assert.equal(rotReplayAfterCompBody.replayed, true);
+    assert.equal(rotReplayAfterCompBody.receipt.newCredentialId, credBId);
+    assert.equal(rotReplayAfterCompBody.currentDevice.status, 'COMPROMISED');
+    assert.equal(rotReplayAfterCompBody.currentDevice.operational, false);
+
+    // 6. Revocación definitiva COMPROMISED -> REVOKED conservando auditoría de compromiso
     const revokeRes = await fetch(
       `${gateway}/api/vehicles/${vehicleId}/devices/${deviceId}/revoke`,
       {
@@ -648,7 +887,7 @@ async function main() {
           'content-type': 'application/json',
           'x-request-id': 'gateway-https-device-revoke',
         },
-        body: JSON.stringify({ reason: 'SECURITY_COMPROMISE' }),
+        body: JSON.stringify({ reason: 'ADMINISTRATIVE' }),
       },
     );
     assert.equal(revokeRes.status, 200);
@@ -657,22 +896,83 @@ async function main() {
       data: {
         status: string;
         operational: boolean;
+        compromisedAt: string | null;
         credential: { status: string; usable: boolean };
         revocationReason: string | null;
       };
     };
     assert.equal(revokePayload.status, 'REVOKED');
     assert.equal(revokePayload.data.operational, false);
+    assert.equal(revokePayload.data.compromisedAt, compBody.receipt.compromisedAt);
     assert.equal(revokePayload.data.credential.status, 'REVOKED');
     assert.equal(revokePayload.data.credential.usable, false);
-    assert.equal(revokePayload.data.revocationReason, 'SECURITY_COMPROMISE');
+    assert.equal(revokePayload.data.revocationReason, 'ADMINISTRATIVE');
 
-    // Gateway nunca llama directamente a Device; todas las operaciones pasaron por Vehicle
+    // Reintento de la rotación A -> B tras REVOKED: recibo histórico intacto y currentDevice REVOKED
+    const rotReplayAfterRev = await fetch(
+      `${gateway}/api/vehicles/${vehicleId}/devices/${deviceId}/credentials/rotate`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userJwt}`,
+          'content-type': 'application/json',
+          'idempotency-key': 'idem-https-rot-ab',
+          'x-request-id': 'gateway-https-rot-replay-3',
+        },
+        body: JSON.stringify(rotatePayloadBody),
+      },
+    );
+    assert.equal(rotReplayAfterRev.status, 200);
+    const rotReplayAfterRevBody = (await rotReplayAfterRev.json()) as {
+      replayed: boolean;
+      currentDevice: { status: string; compromisedAt: string | null };
+    };
+    assert.equal(rotReplayAfterRevBody.replayed, true);
+    assert.equal(rotReplayAfterRevBody.currentDevice.status, 'REVOKED');
+    assert.equal(rotReplayAfterRevBody.currentDevice.compromisedAt, compBody.receipt.compromisedAt);
+
+    // Historial OWNER-only (revokedAt DESC, _id DESC) sin filtración de metadatos internos
+    const histRes = await fetch(
+      `${gateway}/api/vehicles/${vehicleId}/devices/${deviceId}/revocations?limit=10`,
+      {
+        headers: {
+          authorization: `Bearer ${userJwt}`,
+          'x-request-id': 'gateway-https-device-history',
+        },
+      },
+    );
+    assert.equal(histRes.status, 200);
+    const histRawText = await histRes.text();
+    assert.equal(histRawText.includes('actorUserId'), false);
+    assert.equal(histRawText.includes('actorService'), false);
+    assert.equal(histRawText.includes('publicKey'), false);
+    const histBody = JSON.parse(histRawText) as {
+      revocations: Array<{ targetType: string; reason: string; credentialId: string | null }>;
+    };
+    assert.deepEqual(
+      histBody.revocations.map((r) => [r.targetType, r.reason, r.credentialId]),
+      [
+        ['DEVICE', 'ADMINISTRATIVE', null],
+        ['CREDENTIAL', 'SECURITY_COMPROMISE', credBId],
+        ['CREDENTIAL', 'CREDENTIAL_ROTATED', credAId],
+      ],
+    );
+
+    // Ningún registro idempotente almacena JWT, claves privadas, firmas ni desafíos en claro
+    const idemDocs = await deviceDb.collection('device_idempotency_records').find({}).toArray();
+    assert.equal(idemDocs.length, 3);
+    const serializedIdem = JSON.stringify(idemDocs);
+    assert.equal(serializedIdem.includes(userJwt), false);
+    assert.equal(serializedIdem.includes(previousSignature), false);
+    assert.equal(serializedIdem.includes(newSignature), false);
+    assert.equal(serializedIdem.includes(rotChalPayload.data.challenge), false);
+
+    // Gateway nunca llama directamente a Device ni Device llama a Vehicle; todas las operaciones pasaron por Vehicle
     assert.equal(
       await vehicleDb
         .collection(NONCE_COLLECTION)
         .countDocuments({ sender: 'api-gateway', audience: 'vehicle-service' }),
-      11,
+      20,
     );
     assert.equal(
       await deviceDb
@@ -681,10 +981,16 @@ async function main() {
       0,
     );
     assert.equal(
+      await vehicleDb
+        .collection(NONCE_COLLECTION)
+        .countDocuments({ sender: 'device-service', audience: 'vehicle-service' }),
+      0,
+    );
+    assert.equal(
       await deviceDb
         .collection(NONCE_COLLECTION)
         .countDocuments({ sender: 'vehicle-service', audience: 'device-service' }),
-      12,
+      22,
     );
 
     // Incluso con HMAC válido de api-gateway -> device-service, Device rechaza llamadores distintos de vehicle-service
@@ -798,7 +1104,7 @@ async function main() {
     });
     assert.ok(unavailable.status === 502 || unavailable.status === 504);
     console.log(
-      'TKT-009.8E.2 HTTPS integrations: PASS (Gateway→Vehicle→Device real Ed25519 enrollment, query, patch and revocation; Vehicle→Identity; security negatives rejected)',
+      'TKT-009.8E.2 HTTPS integrations: PASS (Gateway→Vehicle→Device real Ed25519 enrollment, dual-sig credential rotation, authenticated idempotency retries, historical credential revocation, COMPROMISED→REVOKED, OWNER revocation history; Vehicle→Identity; security negatives rejected)',
     );
   } finally {
     await mongoClient?.close().catch(() => undefined);

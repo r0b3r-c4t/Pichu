@@ -5,7 +5,9 @@ import {
   isCredentialUsable,
   type DeviceCredential,
 } from '../models/device-credential.model.js';
+import { DeviceRevocationModel } from '../models/device-revocation.model.js';
 import { DeviceModel, type Device } from '../models/device.model.js';
+import { resolveAttemptNow, type DeviceClockOptions } from './device-errors.js';
 
 const OBJECT_ID_PATTERN = /^[a-f0-9]{24}$/;
 
@@ -25,8 +27,9 @@ export interface EffectiveDeviceBinding {
 
 /**
  * Internal lookup (no HTTP endpoint yet). Returns evidence only for an ACTIVE device without
- * revocation fields, with a vehicle and link actor, and exactly one usable credential, read from
- * one snapshot. Anything else, including inconsistent states, yields null.
+ * compromise or revocation fields, with a vehicle and link actor, and exactly one usable
+ * credential, read from one snapshot. Anything else, including COMPROMISED or inconsistent states,
+ * yields null.
  *
  * Consistency limit: the result is a point-in-time read. It holds no lock and may be stale as soon
  * as it is returned; it is not a guarantee against cross-service TOCTOU. Device-local mutations
@@ -34,15 +37,17 @@ export interface EffectiveDeviceBinding {
  */
 export async function findEffectiveDeviceBinding(
   deviceId: string,
-  options: { now?: Date } = {},
+  options: DeviceClockOptions = {},
 ): Promise<EffectiveDeviceBinding | null> {
   if (!OBJECT_ID_PATTERN.test(deviceId)) return null;
   const id = new Types.ObjectId(deviceId);
-  const now = options.now ?? new Date();
   return runInDeviceTransaction(async (session) => {
+    const now = resolveAttemptNow(options);
     const device = await DeviceModel.findOne({
       _id: id,
       status: 'ACTIVE',
+      compromisedAt: null,
+      compromisedByUserId: null,
       revokedAt: null,
       revocationId: null,
       vehicleId: { $ne: null },
@@ -61,10 +66,19 @@ export async function findEffectiveDeviceBinding(
       !credential ||
       !credential.deviceId.equals(id) ||
       credential.algorithm !== 'Ed25519' ||
+      credential.revokedAt !== null ||
+      credential.revocationId !== null ||
       !isCredentialUsable(credential, now)
     ) {
       return null;
     }
+    const contradictoryRevocation = await DeviceRevocationModel.exists({
+      $or: [
+        { targetType: 'DEVICE', deviceId: id },
+        { targetType: 'CREDENTIAL', credentialId: credential._id },
+      ],
+    }).session(session);
+    if (contradictoryRevocation) return null;
     return Object.freeze({
       deviceId: String(device._id),
       vehicleId: String(device.vehicleId),

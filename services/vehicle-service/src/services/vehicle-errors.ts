@@ -1,5 +1,10 @@
 export type VehicleDomainErrorCode =
-  'VALIDATION_ERROR' | 'FORBIDDEN' | 'NOT_FOUND' | 'CONFLICT' | 'DATABASE_UNAVAILABLE';
+  | 'VALIDATION_ERROR'
+  | 'FORBIDDEN'
+  | 'NOT_FOUND'
+  | 'CONFLICT'
+  | 'IDEMPOTENCY_KEY_CONFLICT'
+  | 'DATABASE_UNAVAILABLE';
 
 export class VehicleServiceError extends Error {
   constructor(

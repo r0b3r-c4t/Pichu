@@ -5,7 +5,7 @@ import {
   paginationQuerySchema,
   requestIdSchema,
 } from './common.js';
-import { internalBytes32Schema } from './internal.js';
+import { internalBytes32Schema, internalIdentifierV2Schema } from './internal.js';
 
 function containsControlCharacter(value: string): boolean {
   return [...value].some((character) => {
@@ -27,8 +27,19 @@ function boundedDeviceTextSchema(maxLength: number, pattern?: RegExp, patternMes
 }
 
 export const DEVICE_LINK_PROTOCOL_VERSION = 'pichu-device-link-v1' as const;
+export const DEVICE_CREDENTIAL_ROTATION_PROTOCOL_VERSION = 'pichu-device-cred-rotate-v1' as const;
 
-export const deviceStatusSchema = z.enum(['PENDING', 'ACTIVE', 'REVOKED']);
+export const DEVICE_CREDENTIAL_ROTATION_PROOF_ROLES = [
+  'continuity-previous-credential',
+  'possession-new-credential',
+] as const;
+export type DeviceCredentialRotationProofRole =
+  (typeof DEVICE_CREDENTIAL_ROTATION_PROOF_ROLES)[number];
+export const deviceCredentialRotationProofRoleSchema = z.enum(
+  DEVICE_CREDENTIAL_ROTATION_PROOF_ROLES,
+);
+
+export const deviceStatusSchema = z.enum(['PENDING', 'ACTIVE', 'COMPROMISED', 'REVOKED']);
 export type DeviceStatus = z.infer<typeof deviceStatusSchema>;
 
 export const deviceCredentialEffectiveStatusSchema = z.enum(['ACTIVE', 'REVOKED', 'EXPIRED']);
@@ -40,9 +51,45 @@ export const DEVICE_REVOCATION_REASONS = [
   'REPLACED',
   'REGISTRATION_CANCELLED',
   'ADMINISTRATIVE',
+  'CREDENTIAL_ROTATED',
 ] as const;
 export type DeviceRevocationReason = (typeof DEVICE_REVOCATION_REASONS)[number];
 export const deviceRevocationReasonSchema = z.enum(DEVICE_REVOCATION_REASONS);
+
+/** Administrative reasons allowed on device-level revocation (`CREDENTIAL_ROTATED` excluded). */
+export const DEVICE_ADMINISTRATIVE_REVOCATION_REASONS = [
+  'SECURITY_COMPROMISE',
+  'LOST',
+  'REPLACED',
+  'REGISTRATION_CANCELLED',
+  'ADMINISTRATIVE',
+] as const;
+export type DeviceAdministrativeRevocationReason =
+  (typeof DEVICE_ADMINISTRATIVE_REVOCATION_REASONS)[number];
+export const deviceAdministrativeRevocationReasonSchema = z.enum(
+  DEVICE_ADMINISTRATIVE_REVOCATION_REASONS,
+);
+
+/** Administrative reasons allowed on individual credential revocation. */
+export const DEVICE_CREDENTIAL_REVOCATION_REASONS = [
+  'SECURITY_COMPROMISE',
+  'LOST',
+  'REPLACED',
+  'ADMINISTRATIVE',
+] as const;
+export type DeviceCredentialRevocationReason =
+  (typeof DEVICE_CREDENTIAL_REVOCATION_REASONS)[number];
+export const deviceCredentialRevocationReasonSchema = z.enum(DEVICE_CREDENTIAL_REVOCATION_REASONS);
+
+export const deviceRevocationTargetTypeSchema = z.enum(['DEVICE', 'CREDENTIAL']);
+export type DeviceRevocationTargetType = z.infer<typeof deviceRevocationTargetTypeSchema>;
+
+export const deviceRevocationActorTypeSchema = z.enum(['USER', 'SERVICE', 'SYSTEM']);
+export type DeviceRevocationActorType = z.infer<typeof deviceRevocationActorTypeSchema>;
+
+/** Mandatory Idempotency-Key format for credential/security mutations (`1..128` URL-safe chars). */
+export const deviceIdempotencyKeySchema = internalIdentifierV2Schema;
+export type DeviceIdempotencyKey = z.infer<typeof deviceIdempotencyKeySchema>;
 
 export const deviceIdentifierSchema = boundedDeviceTextSchema(128);
 export const devicePublicKeySchema = z.string().trim().min(32).max(4096);
@@ -212,8 +259,9 @@ export const deviceDetailSchema = z.strictObject({
   createdAt: z.string().datetime({ offset: true }),
   updatedAt: z.string().datetime({ offset: true }),
   linkedAt: z.string().datetime({ offset: true }).nullable(),
+  compromisedAt: z.string().datetime({ offset: true }).nullable(),
   revokedAt: z.string().datetime({ offset: true }).nullable(),
-  revocationReason: deviceRevocationReasonSchema.nullable(),
+  revocationReason: deviceAdministrativeRevocationReasonSchema.nullable(),
 });
 export type DeviceDetail = z.infer<typeof deviceDetailSchema>;
 
@@ -230,6 +278,7 @@ export type DeviceDetailResponse = z.infer<typeof deviceDetailResponseSchema>;
 export const internalDeviceRecordSchema = deviceDetailSchema.extend({
   requestedByUserId: objectIdSchema.nullable(),
   requestedByMembershipId: objectIdSchema.nullable(),
+  compromisedByUserId: objectIdSchema.nullable(),
   revokedByUserId: objectIdSchema.nullable(),
 });
 export type InternalDeviceRecord = z.infer<typeof internalDeviceRecordSchema>;
@@ -366,7 +415,7 @@ export type DeviceLinkResult = z.infer<typeof deviceLinkResultSchema>;
 
 /** Public revocation payload (`POST /api/vehicles/:vehicleId/devices/:deviceId/revoke`). */
 export const deviceRevocationRequestSchema = z.strictObject({
-  reason: deviceRevocationReasonSchema,
+  reason: deviceAdministrativeRevocationReasonSchema,
 });
 export type DeviceRevocationRequest = z.infer<typeof deviceRevocationRequestSchema>;
 
@@ -444,4 +493,340 @@ export const internalDeviceCollectionResponseSchema = z.strictObject({
 });
 export type InternalDeviceCollectionResponse = z.infer<
   typeof internalDeviceCollectionResponseSchema
+>;
+
+export const deviceCredentialParamsSchema = z.strictObject({
+  deviceId: objectIdSchema,
+  credentialId: objectIdSchema,
+});
+export type DeviceCredentialParams = z.infer<typeof deviceCredentialParamsSchema>;
+
+export const vehicleDeviceCredentialParamsSchema = z.strictObject({
+  vehicleId: objectIdSchema,
+  deviceId: objectIdSchema,
+  credentialId: objectIdSchema,
+});
+export type VehicleDeviceCredentialParams = z.infer<typeof vehicleDeviceCredentialParamsSchema>;
+
+/**
+ * Public individual credential revocation payload
+ * (`POST /api/vehicles/:vehicleId/devices/:deviceId/credentials/:credentialId/revoke`).
+ */
+export const deviceCredentialRevocationRequestSchema = z.strictObject({
+  reason: deviceCredentialRevocationReasonSchema,
+});
+export type DeviceCredentialRevocationRequest = z.infer<
+  typeof deviceCredentialRevocationRequestSchema
+>;
+
+/** Gateway -> Vehicle individual credential revocation payload. */
+export const internalVehicleDeviceCredentialRevokeRequestSchema =
+  deviceCredentialRevocationRequestSchema.extend({
+    userId: objectIdSchema,
+  });
+export type InternalVehicleDeviceCredentialRevokeRequest = z.infer<
+  typeof internalVehicleDeviceCredentialRevokeRequestSchema
+>;
+
+/** Vehicle -> Device individual credential revocation payload. */
+export const internalDeviceCredentialRevokeRequestSchema =
+  deviceCredentialRevocationRequestSchema.extend({
+    vehicleId: objectIdSchema,
+    userId: objectIdSchema,
+    membershipId: objectIdSchema,
+  });
+export type InternalDeviceCredentialRevokeRequest = z.infer<
+  typeof internalDeviceCredentialRevokeRequestSchema
+>;
+
+/**
+ * Immutable historical receipt of an individual credential revocation.
+ * Note: `reason` accepts the full `deviceRevocationReasonSchema` because repeating revocation on
+ * a historical credential previously retired by rotation (`CREDENTIAL_ROTATED`) or device-level
+ * cancellation (`REGISTRATION_CANCELLED`) preserves its original revocation audit (`created: false`).
+ */
+export const deviceCredentialRevocationReceiptSchema = z.strictObject({
+  operation: z.literal('CREDENTIAL_REVOCATION'),
+  deviceId: objectIdSchema,
+  vehicleId: objectIdSchema,
+  credentialId: objectIdSchema,
+  keyId: deviceKeyIdSchema,
+  fingerprint: deviceFingerprintSchema,
+  status: z.literal('REVOKED'),
+  revocationId: objectIdSchema,
+  revocationTargetType: deviceRevocationTargetTypeSchema,
+  reason: deviceRevocationReasonSchema,
+  actorType: deviceRevocationActorTypeSchema,
+  revokedAt: z.string().datetime({ offset: true }),
+  created: z.boolean(),
+});
+export type DeviceCredentialRevocationReceipt = z.infer<
+  typeof deviceCredentialRevocationReceiptSchema
+>;
+
+export const internalDeviceCredentialRevokeResponseSchema = z.strictObject({
+  replayed: z.boolean(),
+  receipt: deviceCredentialRevocationReceiptSchema,
+  currentDevice: internalDeviceRecordSchema,
+});
+export type InternalDeviceCredentialRevokeResponse = z.infer<
+  typeof internalDeviceCredentialRevokeResponseSchema
+>;
+
+/**
+ * Public credential rotation challenge request
+ * (`POST /api/vehicles/:vehicleId/devices/:deviceId/credentials/rotate/challenge`).
+ */
+export const publicDeviceCredentialRotateChallengeRequestSchema = z.strictObject({
+  newPublicKey: devicePublicKeySchema,
+});
+export type PublicDeviceCredentialRotateChallengeRequest = z.infer<
+  typeof publicDeviceCredentialRotateChallengeRequestSchema
+>;
+
+/** Gateway -> Vehicle credential rotation challenge request. */
+export const internalVehicleDeviceCredentialRotateChallengeRequestSchema =
+  publicDeviceCredentialRotateChallengeRequestSchema.extend({
+    userId: objectIdSchema,
+  });
+export type InternalVehicleDeviceCredentialRotateChallengeRequest = z.infer<
+  typeof internalVehicleDeviceCredentialRotateChallengeRequestSchema
+>;
+
+/** Vehicle -> Device credential rotation challenge creation request. */
+export const internalDeviceCredentialRotateChallengeCreateRequestSchema =
+  publicDeviceCredentialRotateChallengeRequestSchema.extend({
+    vehicleId: objectIdSchema,
+    userId: objectIdSchema,
+    membershipId: objectIdSchema,
+    expectedPreviousCredentialId: objectIdSchema,
+  });
+export type InternalDeviceCredentialRotateChallengeCreateRequest = z.infer<
+  typeof internalDeviceCredentialRotateChallengeCreateRequestSchema
+>;
+
+/**
+ * Authoritative rotation challenge payload returned so the ESP32 can construct both canonical
+ * 11-line `pichu-device-cred-rotate-v1` messages without guessing any field.
+ */
+export const deviceCredentialRotationChallengeSchema = z.strictObject({
+  protocol: z.literal(DEVICE_CREDENTIAL_ROTATION_PROTOCOL_VERSION),
+  challengeId: objectIdSchema,
+  deviceId: objectIdSchema,
+  vehicleId: objectIdSchema,
+  actorUserId: objectIdSchema,
+  actorMembershipId: objectIdSchema,
+  previousCredentialId: objectIdSchema,
+  previousFingerprint: deviceFingerprintSchema,
+  newFingerprint: deviceFingerprintSchema,
+  challenge: deviceChallengeNonceSchema,
+  expiresAt: z.string().datetime({ offset: true }),
+});
+export type DeviceCredentialRotationChallenge = z.infer<
+  typeof deviceCredentialRotationChallengeSchema
+>;
+
+export const internalDeviceCredentialRotateChallengeResponseSchema = z.strictObject({
+  data: deviceCredentialRotationChallengeSchema,
+});
+export type InternalDeviceCredentialRotateChallengeResponse = z.infer<
+  typeof internalDeviceCredentialRotateChallengeResponseSchema
+>;
+
+/**
+ * Public credential rotation completion request
+ * (`POST /api/vehicles/:vehicleId/devices/:deviceId/credentials/rotate`).
+ */
+export const publicDeviceCredentialRotateRequestSchema = z.strictObject({
+  challengeId: objectIdSchema,
+  challenge: deviceChallengeNonceSchema,
+  newPublicKey: devicePublicKeySchema,
+  previousSignature: deviceEd25519SignatureSchema,
+  newSignature: deviceEd25519SignatureSchema,
+});
+export type PublicDeviceCredentialRotateRequest = z.infer<
+  typeof publicDeviceCredentialRotateRequestSchema
+>;
+
+/** Gateway -> Vehicle credential rotation completion request. */
+export const internalVehicleDeviceCredentialRotateRequestSchema =
+  publicDeviceCredentialRotateRequestSchema.extend({
+    userId: objectIdSchema,
+  });
+export type InternalVehicleDeviceCredentialRotateRequest = z.infer<
+  typeof internalVehicleDeviceCredentialRotateRequestSchema
+>;
+
+/** Vehicle -> Device credential rotation completion request. */
+export const internalDeviceCredentialRotateCompleteRequestSchema =
+  publicDeviceCredentialRotateRequestSchema.extend({
+    vehicleId: objectIdSchema,
+    userId: objectIdSchema,
+    membershipId: objectIdSchema,
+  });
+export type InternalDeviceCredentialRotateCompleteRequest = z.infer<
+  typeof internalDeviceCredentialRotateCompleteRequestSchema
+>;
+
+/**
+ * Immutable historical receipt of a confirmed credential rotation.
+ * Never used as current device security evidence (`VerifiedExternalResourceBinding`).
+ */
+export const deviceCredentialRotationReceiptSchema = z.strictObject({
+  operation: z.literal('CREDENTIAL_ROTATION'),
+  deviceId: objectIdSchema,
+  vehicleId: objectIdSchema,
+  previousCredentialId: objectIdSchema,
+  previousKeyId: deviceKeyIdSchema,
+  previousFingerprint: deviceFingerprintSchema,
+  revocationId: objectIdSchema,
+  revocationReason: z.literal('CREDENTIAL_ROTATED'),
+  newCredentialId: objectIdSchema,
+  newKeyId: deviceKeyIdSchema,
+  newFingerprint: deviceFingerprintSchema,
+  rotatedAt: z.string().datetime({ offset: true }),
+});
+export type DeviceCredentialRotationReceipt = z.infer<typeof deviceCredentialRotationReceiptSchema>;
+
+export const internalDeviceCredentialRotateResponseSchema = z.strictObject({
+  replayed: z.boolean(),
+  receipt: deviceCredentialRotationReceiptSchema,
+  currentDevice: internalDeviceRecordSchema,
+});
+export type InternalDeviceCredentialRotateResponse = z.infer<
+  typeof internalDeviceCredentialRotateResponseSchema
+>;
+
+/** Public device compromise declaration (`POST /api/vehicles/:vehicleId/devices/:deviceId/compromise`). */
+export const publicDeviceCompromiseRequestSchema = z.strictObject({});
+export type PublicDeviceCompromiseRequest = z.infer<typeof publicDeviceCompromiseRequestSchema>;
+
+/** Gateway -> Vehicle compromise declaration payload. */
+export const internalVehicleDeviceCompromiseRequestSchema = z.strictObject({
+  userId: objectIdSchema,
+});
+export type InternalVehicleDeviceCompromiseRequest = z.infer<
+  typeof internalVehicleDeviceCompromiseRequestSchema
+>;
+
+/** Vehicle -> Device compromise declaration payload. */
+export const internalDeviceCompromiseRequestSchema = z.strictObject({
+  vehicleId: objectIdSchema,
+  userId: objectIdSchema,
+  membershipId: objectIdSchema,
+});
+export type InternalDeviceCompromiseRequest = z.infer<typeof internalDeviceCompromiseRequestSchema>;
+
+/** Immutable historical receipt of a device compromise declaration. */
+export const deviceCompromiseReceiptSchema = z.strictObject({
+  operation: z.literal('DEVICE_COMPROMISE'),
+  deviceId: objectIdSchema,
+  vehicleId: objectIdSchema,
+  compromisedAt: z.string().datetime({ offset: true }),
+  credentialRevocationId: objectIdSchema.nullable(),
+  revokedCredentialId: objectIdSchema.nullable(),
+  created: z.boolean(),
+});
+export type DeviceCompromiseReceipt = z.infer<typeof deviceCompromiseReceiptSchema>;
+
+export const internalDeviceCompromiseResponseSchema = z.strictObject({
+  replayed: z.boolean(),
+  receipt: deviceCompromiseReceiptSchema,
+  currentDevice: internalDeviceRecordSchema,
+});
+export type InternalDeviceCompromiseResponse = z.infer<
+  typeof internalDeviceCompromiseResponseSchema
+>;
+
+function isStructurallyValidRevocationHistoryEntry(value: {
+  targetType: DeviceRevocationTargetType;
+  credentialId: string | null;
+  fingerprint: string | null;
+  reason: DeviceRevocationReason;
+}): boolean {
+  if (value.targetType === 'CREDENTIAL') {
+    return value.credentialId !== null && value.fingerprint !== null;
+  }
+  return value.credentialId === null && value.reason !== 'CREDENTIAL_ROTATED';
+}
+
+const revocationHistoryEntryRefine = {
+  message: 'Inconsistent revocation targetType, credentialId, fingerprint, or reason',
+};
+
+const baseDeviceRevocationHistoryItemSchema = z.strictObject({
+  revocationId: objectIdSchema,
+  targetType: deviceRevocationTargetTypeSchema,
+  deviceId: objectIdSchema,
+  vehicleId: objectIdSchema.nullable(),
+  credentialId: objectIdSchema.nullable(),
+  fingerprint: deviceFingerprintSchema.nullable(),
+  reason: deviceRevocationReasonSchema,
+  actorType: deviceRevocationActorTypeSchema,
+  revokedAt: z.string().datetime({ offset: true }),
+  createdAt: z.string().datetime({ offset: true }),
+});
+
+/** Public OWNER-only revocation history item (`GET /api/vehicles/:vehicleId/devices/:deviceId/revocations`). */
+export const deviceRevocationHistoryItemSchema = baseDeviceRevocationHistoryItemSchema.refine(
+  isStructurallyValidRevocationHistoryEntry,
+  revocationHistoryEntryRefine,
+);
+export type DeviceRevocationHistoryItem = z.infer<typeof deviceRevocationHistoryItemSchema>;
+
+/** Internal Device -> Vehicle revocation record before public projection. */
+export const internalDeviceRevocationRecordSchema = baseDeviceRevocationHistoryItemSchema
+  .extend({
+    actorUserId: objectIdSchema.nullable(),
+    actorService: z.string().min(1).max(64).nullable(),
+    requestId: z.string().min(1).max(128).nullable(),
+  })
+  .refine(isStructurallyValidRevocationHistoryEntry, revocationHistoryEntryRefine);
+export type InternalDeviceRevocationRecord = z.infer<typeof internalDeviceRevocationRecordSchema>;
+
+export const vehicleDeviceRevocationListQuerySchema = paginationQuerySchema.extend({
+  cursor: deviceListCursorSchema.optional(),
+});
+export type VehicleDeviceRevocationListQuery = z.infer<
+  typeof vehicleDeviceRevocationListQuerySchema
+>;
+
+export const internalVehicleDeviceRevocationListQuerySchema =
+  vehicleDeviceRevocationListQuerySchema.extend({
+    userId: objectIdSchema,
+  });
+export type InternalVehicleDeviceRevocationListQuery = z.infer<
+  typeof internalVehicleDeviceRevocationListQuerySchema
+>;
+
+/** Vehicle -> Device keyset query (`GET /internal/devices/:deviceId/revocations`). */
+export const internalDeviceRevocationCollectionQuerySchema = z
+  .strictObject({
+    vehicleId: objectIdSchema,
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+    afterRevokedAt: z.string().datetime({ offset: true }).optional(),
+    afterId: objectIdSchema.optional(),
+  })
+  .refine((query) => (query.afterRevokedAt === undefined) === (query.afterId === undefined), {
+    message: 'afterRevokedAt and afterId must be provided together',
+  });
+export type InternalDeviceRevocationCollectionQuery = z.infer<
+  typeof internalDeviceRevocationCollectionQuerySchema
+>;
+
+export const internalDeviceRevocationCollectionResponseSchema = z.strictObject({
+  revocations: z.array(internalDeviceRevocationRecordSchema),
+  hasMore: z.boolean(),
+});
+export type InternalDeviceRevocationCollectionResponse = z.infer<
+  typeof internalDeviceRevocationCollectionResponseSchema
+>;
+
+export const vehicleDeviceRevocationListResponseSchema = z.strictObject({
+  revocations: z.array(deviceRevocationHistoryItemSchema),
+  page: vehicleDeviceListPageSchema,
+  requestId: requestIdSchema.optional(),
+});
+export type VehicleDeviceRevocationListResponse = z.infer<
+  typeof vehicleDeviceRevocationListResponseSchema
 >;

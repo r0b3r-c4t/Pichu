@@ -4,21 +4,29 @@ import { closeDatabase, connectDatabase } from '../database/connection.js';
 import {
   applyDeviceFoundationMigration,
   DeviceMigrationBlockedError,
+  inspectDeviceMigrationPostflight,
   inspectDeviceMigrationPreflight,
 } from '../database/migration.js';
 
 /**
- * Operator entry point. `--preflight` is read-only; `--apply` must be requested explicitly.
- * Reports contain identifiers and counts only, never key material or connection strings.
+ * Operator entry point. `--preflight` and `--postflight` are read-only; `--apply` must be
+ * requested explicitly. Reports contain identifiers and counts only, never key material or
+ * connection strings.
  */
-const mode = process.argv.includes('--apply')
-  ? 'apply'
-  : process.argv.includes('--preflight')
-    ? 'preflight'
+const selectedFlags = (['--preflight', '--apply', '--postflight'] as const).filter((flag) =>
+  process.argv.includes(flag),
+);
+const mode =
+  selectedFlags.length === 1
+    ? selectedFlags[0] === '--apply'
+      ? 'apply'
+      : selectedFlags[0] === '--postflight'
+        ? 'postflight'
+        : 'preflight'
     : undefined;
 
 if (!mode) {
-  console.error('Usage: device-foundation-migration (--preflight | --apply)');
+  console.error('Usage: device-foundation-migration (--preflight | --apply | --postflight)');
   process.exit(2);
 }
 
@@ -30,7 +38,9 @@ try {
   const report =
     mode === 'apply'
       ? await applyDeviceFoundationMigration(db, { log: (message) => console.info(message) })
-      : await inspectDeviceMigrationPreflight(db);
+      : mode === 'postflight'
+        ? await inspectDeviceMigrationPostflight(db)
+        : await inspectDeviceMigrationPreflight(db);
   console.info(JSON.stringify({ mode, report }, null, 2));
 } catch (error) {
   if (error instanceof DeviceMigrationBlockedError) {

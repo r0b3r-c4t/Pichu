@@ -1,12 +1,19 @@
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
+  deviceCredentialParamsSchema,
+  deviceIdempotencyKeySchema,
   deviceReferenceParamsSchema,
   deviceRegistrationRequestSchema,
   internalDeviceChallengeCreateRequestSchema,
   internalDeviceCollectionQuerySchema,
+  internalDeviceCompromiseRequestSchema,
+  internalDeviceCredentialRevokeRequestSchema,
+  internalDeviceCredentialRotateChallengeCreateRequestSchema,
+  internalDeviceCredentialRotateCompleteRequestSchema,
   internalDeviceLinkCompleteRequestSchema,
   internalDeviceMetadataUpdateRequestSchema,
+  internalDeviceRevocationCollectionQuerySchema,
   internalDeviceRevokeRequestSchema,
   vehicleParamsSchema,
 } from '@pichu/contracts';
@@ -17,6 +24,10 @@ import type { ServerOptions } from 'node:https';
 import { assertDeviceDatabaseReady } from './database/bootstrap.js';
 import { docsRoutes } from './routes/docs.js';
 import { DevicePublicKeyError, parseDevicePublicKey } from './security/device-public-key.js';
+import {
+  completeDeviceCredentialRotation,
+  createDeviceCredentialRotationChallenge,
+} from './services/device-credential-rotation.service.js';
 import { DeviceServiceError } from './services/device-errors.js';
 import { completeDeviceLink, createDeviceChallenge } from './services/device-link.service.js';
 import { updateDeviceMetadata } from './services/device-metadata.service.js';
@@ -26,8 +37,11 @@ import {
 } from './services/device-query.service.js';
 import { registerDevice } from './services/device-registration.service.js';
 import {
+  compromiseDeviceWithIdempotency,
+  listInternalDeviceRevocations,
   revocationActorFromInternalPrincipal,
   revokeDevice,
+  revokeDeviceCredentialWithIdempotency,
 } from './services/device-revocation.service.js';
 
 export interface DeviceAppDependencies {
@@ -79,6 +93,14 @@ function handleDomainError(request: FastifyRequest, reply: FastifyReply, error: 
       return sendUnavailable(request, reply);
     case 'INVALID_DEVICE_KEY':
       return sendError(request, reply, 400, 'INVALID_DEVICE_KEY', 'Invalid device key');
+    case 'INVALID_IDEMPOTENCY_KEY':
+      return sendError(
+        request,
+        reply,
+        400,
+        'VALIDATION_ERROR',
+        'Missing or invalid Idempotency-Key header',
+      );
     case 'INVALID_PROOF':
       return sendError(request, reply, 400, 'INVALID_PROOF', 'Invalid device proof');
     case 'INVALID_REVOCATION_REQUEST':
@@ -94,7 +116,13 @@ function handleDomainError(request: FastifyRequest, reply: FastifyReply, error: 
       return sendError(request, reply, 403, error.code, 'Enrollment or actor context mismatch');
     case 'DEVICE_NOT_FOUND':
     case 'CREDENTIAL_NOT_FOUND':
-      return sendError(request, reply, 404, error.code, 'Device not found');
+      return sendError(
+        request,
+        reply,
+        404,
+        error.code,
+        error.code === 'CREDENTIAL_NOT_FOUND' ? 'Credential not found' : 'Device not found',
+      );
     case 'DEVICE_ALREADY_REGISTERED':
       return sendError(
         request,
@@ -103,21 +131,34 @@ function handleDomainError(request: FastifyRequest, reply: FastifyReply, error: 
         'DEVICE_ALREADY_REGISTERED',
         'Device already registered',
       );
+    case 'CREDENTIAL_ALREADY_REGISTERED':
+      return sendError(
+        request,
+        reply,
+        409,
+        'CREDENTIAL_ALREADY_REGISTERED',
+        'Credential public key already registered',
+      );
     case 'DEVICE_REVOKED':
       return sendError(request, reply, 409, 'DEVICE_REVOKED', 'Revoked devices cannot be modified');
+    case 'DEVICE_COMPROMISED':
     case 'DEVICE_NOT_LINKABLE':
+    case 'DEVICE_NOT_ROTATABLE':
     case 'UNVERIFIABLE_ENROLLMENT_CONTEXT':
     case 'INVALID_CHALLENGE':
     case 'CREDENTIAL_UNAVAILABLE':
     case 'INVALID_REVOCATION_STATE':
     case 'INCONSISTENT_DEVICE_STATE':
+    case 'IDEMPOTENCY_KEY_CONFLICT':
       return sendError(request, reply, 409, error.code, error.message);
   }
 }
 
 export function createApp(dependencies: DeviceAppDependencies = {}): FastifyInstance {
   const app = Fastify({
-    logger: true,
+    logger: {
+      redact: ['req.headers.authorization', 'req.headers["x-signature"]'],
+    },
     ...(dependencies.https ? { https: dependencies.https } : {}),
   });
   const readinessCheck = dependencies.readinessCheck ?? (() => assertDeviceDatabaseReady());
@@ -389,6 +430,196 @@ export function createApp(dependencies: DeviceAppDependencies = {}): FastifyInst
         }
       },
     );
+
+    scope.post<{ Params: { deviceId: string; credentialId: string } }>(
+      '/internal/devices/:deviceId/credentials/:credentialId/revoke',
+      { config: { internalOperation: 'deviceCredentialRevoke' } },
+      async (request, reply) => {
+        const principal = getInternalPrincipal(request);
+        if (!deviceIdempotencyKeySchema.safeParse(principal.idempotencyKey).success) {
+          return sendError(
+            request,
+            reply,
+            400,
+            'VALIDATION_ERROR',
+            'Missing or invalid Idempotency-Key header',
+          );
+        }
+        const params = deviceCredentialParamsSchema.safeParse(request.params);
+        const body = internalDeviceCredentialRevokeRequestSchema.safeParse(request.body);
+        if (!params.success || !body.success) {
+          return sendError(
+            request,
+            reply,
+            400,
+            'VALIDATION_ERROR',
+            'Invalid credential revocation request',
+          );
+        }
+        try {
+          const result = await revokeDeviceCredentialWithIdempotency({
+            principal,
+            deviceId: params.data.deviceId,
+            credentialId: params.data.credentialId,
+            vehicleId: body.data.vehicleId,
+            actorUserId: body.data.userId,
+            actorMembershipId: body.data.membershipId,
+            reason: body.data.reason,
+          });
+          return reply.code(200).send(result);
+        } catch (error) {
+          return handleDomainError(request, reply, error);
+        }
+      },
+    );
+
+    scope.post<{ Params: { deviceId: string } }>(
+      '/internal/devices/:deviceId/credentials/rotate/challenge',
+      { config: { internalOperation: 'deviceCredentialRotateChallenge' } },
+      async (request, reply) => {
+        const params = deviceReferenceParamsSchema.safeParse(request.params);
+        const body = internalDeviceCredentialRotateChallengeCreateRequestSchema.safeParse(
+          request.body,
+        );
+        if (!params.success || !body.success) {
+          return sendError(
+            request,
+            reply,
+            400,
+            'VALIDATION_ERROR',
+            'Invalid credential rotation challenge request',
+          );
+        }
+        try {
+          const data = await createDeviceCredentialRotationChallenge({
+            deviceId: params.data.deviceId,
+            vehicleId: body.data.vehicleId,
+            actorUserId: body.data.userId,
+            actorMembershipId: body.data.membershipId,
+            expectedPreviousCredentialId: body.data.expectedPreviousCredentialId,
+            newPublicKey: body.data.newPublicKey,
+          });
+          return reply.code(201).send({ data });
+        } catch (error) {
+          return handleDomainError(request, reply, error);
+        }
+      },
+    );
+
+    scope.post<{ Params: { deviceId: string } }>(
+      '/internal/devices/:deviceId/credentials/rotate',
+      { config: { internalOperation: 'deviceCredentialRotate' } },
+      async (request, reply) => {
+        const principal = getInternalPrincipal(request);
+        if (!deviceIdempotencyKeySchema.safeParse(principal.idempotencyKey).success) {
+          return sendError(
+            request,
+            reply,
+            400,
+            'VALIDATION_ERROR',
+            'Missing or invalid Idempotency-Key header',
+          );
+        }
+        const params = deviceReferenceParamsSchema.safeParse(request.params);
+        const body = internalDeviceCredentialRotateCompleteRequestSchema.safeParse(request.body);
+        if (!params.success || !body.success) {
+          return sendError(
+            request,
+            reply,
+            400,
+            'VALIDATION_ERROR',
+            'Invalid credential rotation request',
+          );
+        }
+        try {
+          const result = await completeDeviceCredentialRotation({
+            principal,
+            deviceId: params.data.deviceId,
+            vehicleId: body.data.vehicleId,
+            actorUserId: body.data.userId,
+            actorMembershipId: body.data.membershipId,
+            challengeId: body.data.challengeId,
+            challenge: body.data.challenge,
+            newPublicKey: body.data.newPublicKey,
+            previousSignature: body.data.previousSignature,
+            newSignature: body.data.newSignature,
+          });
+          return reply.code(200).send(result);
+        } catch (error) {
+          return handleDomainError(request, reply, error);
+        }
+      },
+    );
+
+    scope.post<{ Params: { deviceId: string } }>(
+      '/internal/devices/:deviceId/compromise',
+      { config: { internalOperation: 'deviceCompromise' } },
+      async (request, reply) => {
+        const principal = getInternalPrincipal(request);
+        if (!deviceIdempotencyKeySchema.safeParse(principal.idempotencyKey).success) {
+          return sendError(
+            request,
+            reply,
+            400,
+            'VALIDATION_ERROR',
+            'Missing or invalid Idempotency-Key header',
+          );
+        }
+        const params = deviceReferenceParamsSchema.safeParse(request.params);
+        const body = internalDeviceCompromiseRequestSchema.safeParse(request.body);
+        if (!params.success || !body.success) {
+          return sendError(
+            request,
+            reply,
+            400,
+            'VALIDATION_ERROR',
+            'Invalid device compromise request',
+          );
+        }
+        try {
+          const result = await compromiseDeviceWithIdempotency({
+            principal,
+            deviceId: params.data.deviceId,
+            vehicleId: body.data.vehicleId,
+            actorUserId: body.data.userId,
+            actorMembershipId: body.data.membershipId,
+          });
+          return reply.code(200).send(result);
+        } catch (error) {
+          return handleDomainError(request, reply, error);
+        }
+      },
+    );
+
+    scope.get<{ Params: { deviceId: string } }>(
+      '/internal/devices/:deviceId/revocations',
+      { config: { internalOperation: 'deviceRevocationList' } },
+      async (request, reply) => {
+        const params = deviceReferenceParamsSchema.safeParse(request.params);
+        const query = internalDeviceRevocationCollectionQuerySchema.safeParse(request.query);
+        if (!params.success || !query.success) {
+          return sendError(
+            request,
+            reply,
+            400,
+            'VALIDATION_ERROR',
+            'Invalid revocation history request',
+          );
+        }
+        try {
+          const page = await listInternalDeviceRevocations({
+            deviceId: params.data.deviceId,
+            vehicleId: query.data.vehicleId,
+            limit: query.data.limit,
+            afterRevokedAt: query.data.afterRevokedAt,
+            afterId: query.data.afterId,
+          });
+          return reply.code(200).send(page);
+        } catch (error) {
+          return handleDomainError(request, reply, error);
+        }
+      },
+    );
   };
 
   if (dependencies.internalAuth) {
@@ -433,6 +664,31 @@ export function createApp(dependencies: DeviceAppDependencies = {}): FastifyInst
         deviceRevoke: {
           method: 'POST',
           route: '/internal/devices/:deviceId/revoke',
+          senders: ['vehicle-service'],
+        },
+        deviceCredentialRevoke: {
+          method: 'POST',
+          route: '/internal/devices/:deviceId/credentials/:credentialId/revoke',
+          senders: ['vehicle-service'],
+        },
+        deviceCredentialRotateChallenge: {
+          method: 'POST',
+          route: '/internal/devices/:deviceId/credentials/rotate/challenge',
+          senders: ['vehicle-service'],
+        },
+        deviceCredentialRotate: {
+          method: 'POST',
+          route: '/internal/devices/:deviceId/credentials/rotate',
+          senders: ['vehicle-service'],
+        },
+        deviceCompromise: {
+          method: 'POST',
+          route: '/internal/devices/:deviceId/compromise',
+          senders: ['vehicle-service'],
+        },
+        deviceRevocationList: {
+          method: 'GET',
+          route: '/internal/devices/:deviceId/revocations',
           senders: ['vehicle-service'],
         },
       },

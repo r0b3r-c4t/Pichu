@@ -1,11 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEVICE_ADMINISTRATIVE_REVOCATION_REASONS,
+  DEVICE_CREDENTIAL_REVOCATION_REASONS,
+  DEVICE_CREDENTIAL_ROTATION_PROOF_ROLES,
+  DEVICE_CREDENTIAL_ROTATION_PROTOCOL_VERSION,
   DEVICE_LINK_PROTOCOL_VERSION,
   DEVICE_METADATA_FIELDS,
   DEVICE_REVOCATION_REASONS,
+  deviceCompromiseReceiptSchema,
+  deviceCredentialRevocationReceiptSchema,
+  deviceCredentialRevocationRequestSchema,
+  deviceCredentialRotationChallengeSchema,
+  deviceCredentialRotationReceiptSchema,
   deviceDetailResponseSchema,
   deviceDetailSchema,
+  deviceIdempotencyKeySchema,
   deviceIdentityResponseSchema,
   deviceIdentifierSchema,
   deviceLinkChallengeSchema,
@@ -16,21 +26,38 @@ import {
   deviceReferenceParamsSchema,
   deviceRegistrationRequestSchema,
   deviceRegistrationResponseSchema,
+  deviceRevocationHistoryItemSchema,
   deviceRevocationRequestSchema,
   deviceRevocationResponseSchema,
   deviceRevocationSchema,
+  deviceStatusSchema,
   deviceSummarySchema,
   internalDeviceCollectionQuerySchema,
+  internalDeviceCompromiseResponseSchema,
+  internalDeviceCredentialRevokeResponseSchema,
+  internalDeviceCredentialRotateResponseSchema,
   internalDeviceRecordSchema,
+  internalDeviceRevocationCollectionQuerySchema,
+  internalDeviceRevocationRecordSchema,
   internalVehicleDeviceMetadataUpdateRequestSchema,
   publicDeviceChallengeRequestSchema,
+  publicDeviceCompromiseRequestSchema,
+  publicDeviceCredentialRotateChallengeRequestSchema,
+  publicDeviceCredentialRotateRequestSchema,
   publicDeviceRegistrationRequestSchema,
   vehicleDeviceChallengeResponseSchema,
+  vehicleDeviceCompromiseResponseSchema,
+  vehicleDeviceCredentialParamsSchema,
+  vehicleDeviceCredentialRevokeResponseSchema,
+  vehicleDeviceCredentialRotateChallengeResponseSchema,
+  vehicleDeviceCredentialRotateResponseSchema,
   vehicleDeviceLinkResponseSchema,
   vehicleDeviceListQuerySchema,
   vehicleDeviceListResponseSchema,
   vehicleDeviceMetadataUpdateResponseSchema,
   vehicleDeviceParamsSchema,
+  vehicleDeviceRevocationListQuerySchema,
+  vehicleDeviceRevocationListResponseSchema,
   vehicleDeviceRevokeResponseSchema,
   invitationAcceptRequestSchema,
   invitationAcceptResponseSchema,
@@ -128,6 +155,7 @@ const sampleDeviceDetail = {
   createdAt: '2026-11-26T12:00:00.000Z',
   updatedAt: '2026-11-26T12:00:00.000Z',
   linkedAt: null,
+  compromisedAt: null,
   revokedAt: null,
   revocationReason: null,
 };
@@ -703,6 +731,7 @@ test('device registration and revocation DTOs separate identity from textual ide
     ...sampleDeviceDetail,
     requestedByUserId: userId,
     requestedByMembershipId: membershipId,
+    compromisedByUserId: null,
     revokedByUserId: null,
   };
   assert.equal(
@@ -760,9 +789,15 @@ test('device registration and revocation DTOs separate identity from textual ide
     }).success,
     true,
   );
-  for (const reason of DEVICE_REVOCATION_REASONS) {
+  for (const reason of DEVICE_ADMINISTRATIVE_REVOCATION_REASONS) {
     assert.equal(deviceRevocationRequestSchema.safeParse({ reason }).success, true, reason);
   }
+  assert.equal(
+    deviceRevocationRequestSchema.safeParse({ reason: 'CREDENTIAL_ROTATED' }).success,
+    false,
+    'CREDENTIAL_ROTATED must never be accepted as an administrative device revocation reason',
+  );
+  assert.equal(DEVICE_REVOCATION_REASONS.includes('CREDENTIAL_ROTATED'), true);
   assert.equal(
     deviceRevocationRequestSchema.safeParse({ reason: 'device-replaced' }).success,
     false,
@@ -882,6 +917,7 @@ test('device metadata, detail, pagination and canonical enrollment contracts enf
     { requestedByUserId: userId },
     { requestedByMembershipId: membershipId },
     { linkedByUserId: userId },
+    { compromisedByUserId: userId },
   ]) {
     assert.equal(
       deviceDetailSchema.safeParse({ ...sampleDeviceDetail, ...forbidden }).success,
@@ -900,6 +936,7 @@ test('device metadata, detail, pagination and canonical enrollment contracts enf
       ...sampleDeviceDetail,
       requestedByUserId: userId,
       requestedByMembershipId: membershipId,
+      compromisedByUserId: null,
       revokedByUserId: null,
     }).success,
     true,
@@ -1038,6 +1075,313 @@ test('device metadata, detail, pagination and canonical enrollment contracts enf
       limit: 50,
       afterCreatedAt: '2026-11-26T12:00:00.000Z',
       afterId: deviceId,
+    }).success,
+    true,
+  );
+});
+
+test('TKT-017 credential lifecycle, COMPROMISED status, immutable receipts and history contracts enforce strict boundaries', () => {
+  const newCredentialId = '507f1f77bcf86cd799439021';
+  const revocationId = '507f1f77bcf86cd799439022';
+  const canonicalChallenge = `${'A'.repeat(42)}A`;
+  const canonicalSignature = `${'A'.repeat(85)}A`;
+
+  assert.equal(deviceStatusSchema.safeParse('COMPROMISED').success, true);
+  assert.equal(deviceStatusSchema.safeParse('SUSPENDED').success, false);
+  assert.deepEqual(DEVICE_CREDENTIAL_ROTATION_PROOF_ROLES, [
+    'continuity-previous-credential',
+    'possession-new-credential',
+  ]);
+  assert.equal(deviceIdempotencyKeySchema.safeParse('idem_key-01').success, true);
+  assert.equal(deviceIdempotencyKeySchema.safeParse('').success, false);
+  assert.equal(deviceIdempotencyKeySchema.safeParse('bad key with spaces').success, false);
+  assert.equal(deviceIdempotencyKeySchema.safeParse('a'.repeat(129)).success, false);
+
+  // Individual credential revocation rejects CREDENTIAL_ROTATED and REGISTRATION_CANCELLED
+  for (const reason of DEVICE_CREDENTIAL_REVOCATION_REASONS) {
+    assert.equal(
+      deviceCredentialRevocationRequestSchema.safeParse({ reason }).success,
+      true,
+      reason,
+    );
+  }
+  assert.equal(
+    deviceCredentialRevocationRequestSchema.safeParse({ reason: 'CREDENTIAL_ROTATED' }).success,
+    false,
+  );
+  assert.equal(
+    deviceCredentialRevocationRequestSchema.safeParse({ reason: 'REGISTRATION_CANCELLED' }).success,
+    false,
+  );
+  assert.equal(
+    vehicleDeviceCredentialParamsSchema.safeParse({ vehicleId, deviceId, credentialId }).success,
+    true,
+  );
+
+  // Rotation challenge & completion contracts
+  assert.equal(
+    publicDeviceCredentialRotateChallengeRequestSchema.safeParse({ publicKey }).success,
+    false,
+  );
+  assert.equal(
+    publicDeviceCredentialRotateChallengeRequestSchema.safeParse({ newPublicKey: publicKey })
+      .success,
+    true,
+  );
+  const rotationChallenge = {
+    protocol: DEVICE_CREDENTIAL_ROTATION_PROTOCOL_VERSION,
+    challengeId,
+    deviceId,
+    vehicleId,
+    actorUserId: userId,
+    actorMembershipId: membershipId,
+    previousCredentialId: credentialId,
+    previousFingerprint: `sha256:${'a'.repeat(64)}`,
+    newFingerprint: `sha256:${'b'.repeat(64)}`,
+    challenge: canonicalChallenge,
+    expiresAt: '2026-11-26T12:05:00.000Z',
+  };
+  assert.equal(deviceCredentialRotationChallengeSchema.safeParse(rotationChallenge).success, true);
+  assert.equal(
+    vehicleDeviceCredentialRotateChallengeResponseSchema.safeParse({
+      challengeId,
+      status: 'ACTIVE',
+      message: 'Credential rotation challenge issued',
+      data: rotationChallenge,
+      requestId: 'req-rot-chal',
+    }).success,
+    true,
+  );
+  assert.equal(
+    publicDeviceCredentialRotateRequestSchema.safeParse({
+      challengeId,
+      challenge: canonicalChallenge,
+      newPublicKey: publicKey,
+      previousSignature: canonicalSignature,
+      newSignature: canonicalSignature,
+    }).success,
+    true,
+  );
+
+  // Rotation receipt separates immutable historical rotation facts from currentDevice state
+  const rotationReceipt = {
+    operation: 'CREDENTIAL_ROTATION' as const,
+    deviceId,
+    vehicleId,
+    previousCredentialId: credentialId,
+    previousKeyId: `dk_${'A'.repeat(22)}`,
+    previousFingerprint: `sha256:${'a'.repeat(64)}`,
+    revocationId,
+    revocationReason: 'CREDENTIAL_ROTATED' as const,
+    newCredentialId,
+    newKeyId: `dk_${'B'.repeat(22)}`,
+    newFingerprint: `sha256:${'b'.repeat(64)}`,
+    rotatedAt: '2026-11-26T12:03:00.000Z',
+  };
+  assert.equal(deviceCredentialRotationReceiptSchema.safeParse(rotationReceipt).success, true);
+
+  // Replay of a confirmed rotation remains valid even if currentDevice is now COMPROMISED or REVOKED
+  const compromisedDevice = {
+    ...sampleDeviceDetail,
+    status: 'COMPROMISED' as const,
+    operational: false,
+    linkedAt: '2026-11-26T12:01:00.000Z',
+    compromisedAt: '2026-11-26T12:10:00.000Z',
+    credential: {
+      ...sampleDeviceDetail.credential,
+      credentialId: newCredentialId,
+      keyId: `dk_${'B'.repeat(22)}`,
+      fingerprint: `sha256:${'b'.repeat(64)}`,
+      status: 'REVOKED' as const,
+      usable: false,
+      revokedAt: '2026-11-26T12:10:00.000Z',
+    },
+  };
+  assert.equal(
+    vehicleDeviceCredentialRotateResponseSchema.safeParse({
+      deviceId,
+      replayed: true,
+      receipt: rotationReceipt,
+      currentDevice: compromisedDevice,
+      message: 'Credential rotation confirmed',
+      requestId: 'req-rot-replay',
+    }).success,
+    true,
+  );
+  assert.equal(
+    internalDeviceCredentialRotateResponseSchema.safeParse({
+      replayed: true,
+      receipt: rotationReceipt,
+      currentDevice: {
+        ...compromisedDevice,
+        requestedByUserId: userId,
+        requestedByMembershipId: membershipId,
+        compromisedByUserId: userId,
+        revokedByUserId: null,
+      },
+    }).success,
+    true,
+  );
+
+  // Credential revocation receipt accepts historical CREDENTIAL_ROTATED on created=false
+  const credRevReceipt = {
+    operation: 'CREDENTIAL_REVOCATION' as const,
+    deviceId,
+    vehicleId,
+    credentialId,
+    keyId: `dk_${'A'.repeat(22)}`,
+    fingerprint: `sha256:${'a'.repeat(64)}`,
+    status: 'REVOKED' as const,
+    revocationId,
+    revocationTargetType: 'CREDENTIAL' as const,
+    reason: 'CREDENTIAL_ROTATED' as const,
+    actorType: 'USER' as const,
+    revokedAt: '2026-11-26T12:03:00.000Z',
+    created: false,
+  };
+  assert.equal(deviceCredentialRevocationReceiptSchema.safeParse(credRevReceipt).success, true);
+  assert.equal(
+    vehicleDeviceCredentialRevokeResponseSchema.safeParse({
+      deviceId,
+      credentialId,
+      replayed: false,
+      receipt: credRevReceipt,
+      currentDevice: {
+        ...sampleDeviceDetail,
+        status: 'ACTIVE',
+        operational: true,
+        linkedAt: '2026-11-26T12:01:00.000Z',
+      },
+      message: 'Credential already revoked',
+      requestId: 'req-cred-rev',
+    }).success,
+    true,
+  );
+  assert.equal(
+    internalDeviceCredentialRevokeResponseSchema.safeParse({
+      replayed: false,
+      receipt: credRevReceipt,
+      currentDevice: {
+        ...sampleDeviceDetail,
+        status: 'ACTIVE',
+        operational: true,
+        linkedAt: '2026-11-26T12:01:00.000Z',
+        requestedByUserId: userId,
+        requestedByMembershipId: membershipId,
+        compromisedByUserId: null,
+        revokedByUserId: null,
+      },
+    }).success,
+    true,
+  );
+
+  // Compromise contracts
+  assert.equal(publicDeviceCompromiseRequestSchema.safeParse({}).success, true);
+  assert.equal(publicDeviceCompromiseRequestSchema.safeParse({ reason: 'x' }).success, false);
+  const compReceipt = {
+    operation: 'DEVICE_COMPROMISE' as const,
+    deviceId,
+    vehicleId,
+    compromisedAt: '2026-11-26T12:10:00.000Z',
+    credentialRevocationId: revocationId,
+    revokedCredentialId: newCredentialId,
+    created: true,
+  };
+  assert.equal(deviceCompromiseReceiptSchema.safeParse(compReceipt).success, true);
+  assert.equal(
+    vehicleDeviceCompromiseResponseSchema.safeParse({
+      deviceId,
+      replayed: false,
+      receipt: compReceipt,
+      currentDevice: compromisedDevice,
+      message: 'Device marked compromised',
+      requestId: 'req-comp',
+    }).success,
+    true,
+  );
+  assert.equal(
+    internalDeviceCompromiseResponseSchema.safeParse({
+      replayed: false,
+      receipt: compReceipt,
+      currentDevice: {
+        ...compromisedDevice,
+        requestedByUserId: userId,
+        requestedByMembershipId: membershipId,
+        compromisedByUserId: userId,
+        revokedByUserId: null,
+      },
+    }).success,
+    true,
+  );
+
+  // Revocation history item & query contracts
+  const credHistoryItem = {
+    revocationId,
+    targetType: 'CREDENTIAL' as const,
+    deviceId,
+    vehicleId,
+    credentialId,
+    fingerprint: `sha256:${'a'.repeat(64)}`,
+    reason: 'CREDENTIAL_ROTATED' as const,
+    actorType: 'USER' as const,
+    revokedAt: '2026-11-26T12:03:00.000Z',
+    createdAt: '2026-11-26T12:03:00.000Z',
+  };
+  assert.equal(deviceRevocationHistoryItemSchema.safeParse(credHistoryItem).success, true);
+  assert.equal(
+    deviceRevocationHistoryItemSchema.safeParse({ ...credHistoryItem, actorUserId: userId })
+      .success,
+    false,
+    'public history item must strip actorUserId',
+  );
+  assert.equal(
+    internalDeviceRevocationRecordSchema.safeParse({
+      ...credHistoryItem,
+      actorUserId: userId,
+      actorService: 'vehicle-service',
+      requestId: 'req-rot',
+    }).success,
+    true,
+  );
+  // Structural cross-checks: DEVICE target cannot carry CREDENTIAL_ROTATED or credentialId
+  assert.equal(
+    deviceRevocationHistoryItemSchema.safeParse({
+      ...credHistoryItem,
+      targetType: 'DEVICE',
+      credentialId: null,
+    }).success,
+    false,
+  );
+  assert.equal(
+    deviceRevocationHistoryItemSchema.safeParse({
+      ...credHistoryItem,
+      credentialId: null,
+    }).success,
+    false,
+  );
+  assert.deepEqual(vehicleDeviceRevocationListQuerySchema.parse({}), { limit: 20 });
+  assert.equal(
+    internalDeviceRevocationCollectionQuerySchema.safeParse({
+      vehicleId,
+      limit: 10,
+      afterRevokedAt: '2026-11-26T12:03:00.000Z',
+    }).success,
+    false,
+  );
+  assert.equal(
+    internalDeviceRevocationCollectionQuerySchema.safeParse({
+      vehicleId,
+      limit: 10,
+      afterRevokedAt: '2026-11-26T12:03:00.000Z',
+      afterId: revocationId,
+    }).success,
+    true,
+  );
+  assert.equal(
+    vehicleDeviceRevocationListResponseSchema.safeParse({
+      revocations: [credHistoryItem],
+      page: { nextCursor: null },
+      requestId: 'req-hist',
     }).success,
     true,
   );

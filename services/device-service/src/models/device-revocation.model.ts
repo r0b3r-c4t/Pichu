@@ -11,6 +11,7 @@ export const DEVICE_REVOCATION_REASONS = [
   'REPLACED',
   'REGISTRATION_CANCELLED',
   'ADMINISTRATIVE',
+  'CREDENTIAL_ROTATED',
 ] as const;
 export type DeviceRevocationReason = (typeof DEVICE_REVOCATION_REASONS)[number];
 
@@ -28,9 +29,9 @@ export interface DeviceRevocationActorRecord {
 }
 
 /**
- * Durable, append-only revocation record. Mongoose middleware rejects ordinary updates and
- * deletes, but this is an application-level guard only: MongoDB administrators and direct driver
- * access can still modify the collection.
+ * Durable, append-only revocation record. Mongoose hooks reject ordinary updates and deletes,
+ * but this is an application-level guard only: MongoDB administrators and direct driver access
+ * can still modify the collection.
  */
 export interface DeviceRevocation {
   targetType: DeviceRevocationTargetType;
@@ -96,25 +97,36 @@ const deviceRevocationSchema = new Schema<DeviceRevocation>(
   },
 );
 
+function hasValidActor(actor: DeviceRevocationActorRecord | undefined | null): boolean {
+  return (
+    !!actor &&
+    ((actor.type === 'USER' && !!actor.userId && actor.service === 'vehicle-service') ||
+      (actor.type === 'SERVICE' && actor.userId === null && actor.service === 'vehicle-service') ||
+      (actor.type === 'SYSTEM' && actor.userId === null && actor.service === null))
+  );
+}
+
 deviceRevocationSchema.pre('validate', function validateRevocationInvariants() {
   if (this.targetType === 'DEVICE' && this.credentialId !== null) {
     this.invalidate('credentialId', 'DEVICE revocations cannot target a single credential');
   }
+  if (this.targetType === 'DEVICE' && this.reason === 'CREDENTIAL_ROTATED') {
+    this.invalidate('reason', 'CREDENTIAL_ROTATED applies exclusively to CREDENTIAL revocations');
+  }
   if (this.targetType === 'CREDENTIAL' && (!this.credentialId || !this.fingerprint)) {
     this.invalidate('credentialId', 'CREDENTIAL revocations require credentialId and fingerprint');
   }
-  const actor = this.actor;
-  const validActor =
-    !!actor &&
-    ((actor.type === 'USER' && !!actor.userId && actor.service === 'vehicle-service') ||
-      (actor.type === 'SERVICE' && actor.userId === null && actor.service === 'vehicle-service') ||
-      (actor.type === 'SYSTEM' && actor.userId === null && actor.service === null));
-  if (!validActor) this.invalidate('actor', 'Invalid revocation actor combination');
+  if (this.targetType === 'CREDENTIAL' && this.reason === 'REGISTRATION_CANCELLED') {
+    this.invalidate('reason', 'REGISTRATION_CANCELLED applies exclusively to DEVICE revocations');
+  }
+  if (!hasValidActor(this.actor)) {
+    this.invalidate('actor', 'Invalid revocation actor combination');
+  }
 });
 
-class AppendOnlyRevocationError extends Error {
-  constructor() {
-    super('Device revocation records are append-only');
+export class AppendOnlyRevocationError extends Error {
+  constructor(message = 'Device revocation records are append-only') {
+    super(message);
     this.name = 'AppendOnlyRevocationError';
   }
 }
@@ -142,10 +154,28 @@ deviceRevocationSchema.pre(
   { document: true, query: false },
   rejectMutation,
 );
-deviceRevocationSchema.pre('save', function rejectExistingSave() {
+deviceRevocationSchema.pre('save', function guardRevocationSave() {
   if (!this.isNew) rejectMutation();
+  if (
+    !this.deviceId ||
+    !(DEVICE_REVOCATION_TARGET_TYPES as readonly string[]).includes(this.targetType) ||
+    !(DEVICE_REVOCATION_REASONS as readonly string[]).includes(this.reason) ||
+    !DEVICE_REVOCATION_REQUEST_ID_PATTERN.test(this.requestId ?? '') ||
+    !(this.revokedAt instanceof Date) ||
+    Number.isNaN(this.revokedAt.getTime()) ||
+    !hasValidActor(this.actor) ||
+    (this.targetType === 'DEVICE' &&
+      (this.credentialId !== null || this.reason === 'CREDENTIAL_ROTATED')) ||
+    (this.targetType === 'CREDENTIAL' &&
+      (!this.credentialId ||
+        !DEVICE_KEY_FINGERPRINT_PATTERN.test(this.fingerprint ?? '') ||
+        this.reason === 'REGISTRATION_CANCELLED'))
+  ) {
+    throw new AppendOnlyRevocationError('Invalid revocation record invariant');
+  }
 });
 deviceRevocationSchema.pre('bulkWrite', rejectMutation);
+deviceRevocationSchema.pre('insertMany', rejectMutation);
 
 deviceRevocationSchema.index(
   { deviceId: 1 },
@@ -166,6 +196,11 @@ deviceRevocationSchema.index(
 deviceRevocationSchema.index(
   { deviceId: 1, revokedAt: -1 },
   { name: 'device_revocation_device_history_idx' },
+);
+/** Deterministic keyset pagination `(revokedAt DESC, _id DESC)` per device without SORT. */
+deviceRevocationSchema.index(
+  { deviceId: 1, revokedAt: -1, _id: -1 },
+  { name: 'device_revocation_device_history_cursor_idx' },
 );
 deviceRevocationSchema.index(
   { vehicleId: 1, revokedAt: -1 },

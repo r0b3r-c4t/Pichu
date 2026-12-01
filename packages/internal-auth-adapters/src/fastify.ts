@@ -306,6 +306,9 @@ export const internalAuthPlugin: FastifyPluginAsync<InternalAuthPluginOptions> =
       nonce: state.headers['x-nonce'],
       timestamp: Number(state.headers['x-timestamp']),
       deadline: Number(state.headers['x-internal-deadline']),
+      ...(state.headers['idempotency-key'] !== undefined
+        ? { idempotencyKey: state.headers['idempotency-key'] }
+        : {}),
     });
   });
   app.addHook('preHandler', async (request) => {

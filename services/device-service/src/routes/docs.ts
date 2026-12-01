@@ -5,7 +5,7 @@ import type { OpenAPIV3 } from 'openapi-types';
 
 const document = {
   openapi: '3.0.3',
-  info: { title: 'PICHU Device Service', version: '0.2.0' },
+  info: { title: 'PICHU Device Service', version: '0.3.0' },
   paths: {
     '/health': { get: { summary: 'Estado del servicio' } },
     '/health/ready': { get: { summary: 'Disponibilidad (MongoDB, índices, migración, nonces)' } },
@@ -31,6 +31,36 @@ const document = {
     },
     '/internal/devices/{deviceId}/revoke': {
       post: { summary: 'Revocar dispositivo y sus credenciales activas (vehicle-service HMAC)' },
+    },
+    '/internal/devices/{deviceId}/credentials/{credentialId}/revoke': {
+      post: {
+        summary:
+          'Revocar credencial individual con recibo idempotente (vehicle-service HMAC + Idempotency-Key)',
+      },
+    },
+    '/internal/devices/{deviceId}/credentials/rotate/challenge': {
+      post: {
+        summary:
+          'Emitir desafío de rotación pichu-device-cred-rotate-v1 de un solo uso (vehicle-service HMAC)',
+      },
+    },
+    '/internal/devices/{deviceId}/credentials/rotate': {
+      post: {
+        summary:
+          'Confirmar rotación de credencial con doble firma Ed25519 y recibo idempotente (vehicle-service HMAC + Idempotency-Key)',
+      },
+    },
+    '/internal/devices/{deviceId}/compromise': {
+      post: {
+        summary:
+          'Declarar dispositivo COMPROMISED con recibo idempotente (vehicle-service HMAC + Idempotency-Key)',
+      },
+    },
+    '/internal/devices/{deviceId}/revocations': {
+      get: {
+        summary:
+          'Consultar historial keyset (revokedAt DESC, _id DESC) de revocaciones del dispositivo (vehicle-service HMAC)',
+      },
     },
   },
 };
@@ -93,6 +123,54 @@ const requestExamples: Array<{ path: string; method: 'post' | 'patch'; example: 
       reason: 'ADMINISTRATIVE',
     },
   },
+  {
+    path: '/internal/devices/{deviceId}/credentials/{credentialId}/revoke',
+    method: 'post',
+    example: {
+      vehicleId: '507f1f77bcf86cd799439011',
+      userId: '507f1f77bcf86cd799439012',
+      membershipId: '507f1f77bcf86cd799439013',
+      reason: 'SECURITY_COMPROMISE',
+    },
+  },
+  {
+    path: '/internal/devices/{deviceId}/credentials/rotate/challenge',
+    method: 'post',
+    example: {
+      vehicleId: '507f1f77bcf86cd799439011',
+      userId: '507f1f77bcf86cd799439012',
+      membershipId: '507f1f77bcf86cd799439013',
+      expectedPreviousCredentialId: '507f1f77bcf86cd799439017',
+      newPublicKey:
+        '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA45MvtrOX7j8UVh74F4GxZAyeEGjeMtA4e/FfWGi+z6Y=\n-----END PUBLIC KEY-----',
+    },
+  },
+  {
+    path: '/internal/devices/{deviceId}/credentials/rotate',
+    method: 'post',
+    example: {
+      vehicleId: '507f1f77bcf86cd799439011',
+      userId: '507f1f77bcf86cd799439012',
+      membershipId: '507f1f77bcf86cd799439013',
+      challengeId: '507f1f77bcf86cd799439018',
+      challenge: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      newPublicKey:
+        '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA45MvtrOX7j8UVh74F4GxZAyeEGjeMtA4e/FfWGi+z6Y=\n-----END PUBLIC KEY-----',
+      previousSignature:
+        'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      newSignature:
+        'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    },
+  },
+  {
+    path: '/internal/devices/{deviceId}/compromise',
+    method: 'post',
+    example: {
+      vehicleId: '507f1f77bcf86cd799439011',
+      userId: '507f1f77bcf86cd799439012',
+      membershipId: '507f1f77bcf86cd799439013',
+    },
+  },
 ];
 
 const paths = document.paths as unknown as Record<string, Record<string, Record<string, unknown>>>;
@@ -138,11 +216,11 @@ for (const [path, operations] of Object.entries(paths)) {
   for (const operation of Object.values(operations)) {
     operation.responses = {
       ...(operation.responses as Record<string, unknown>),
-      '400': { description: 'Solicitud o prueba criptográfica inválida' },
+      '400': { description: 'Solicitud, Idempotency-Key o prueba criptográfica inválida' },
       '401': { description: 'Autenticación interna HMAC v2 requerida o llamador no autorizado' },
       '403': { description: 'Contexto de enrolamiento o llamador no autorizado' },
-      '404': { description: 'Dispositivo no encontrado' },
-      '409': { description: 'Conflicto de estado, desafío, credencial o unicidad' },
+      '404': { description: 'Dispositivo o credencial no encontrada' },
+      '409': { description: 'Conflicto de estado, desafío, credencial, unicidad o idempotencia' },
       '503': { description: 'Base de datos o dependencia interna no disponible' },
     };
   }
@@ -159,6 +237,14 @@ if (challengeOperation) {
   challengeOperation.responses = {
     ...(challengeOperation.responses as Record<string, unknown>),
     '201': { description: 'Desafío de enrolamiento emitido' },
+  };
+}
+const rotateChallengeOperation =
+  paths['/internal/devices/{deviceId}/credentials/rotate/challenge']?.post;
+if (rotateChallengeOperation) {
+  rotateChallengeOperation.responses = {
+    ...(rotateChallengeOperation.responses as Record<string, unknown>),
+    '201': { description: 'Desafío de rotación de credencial emitido' },
   };
 }
 

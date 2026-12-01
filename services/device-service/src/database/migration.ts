@@ -27,6 +27,8 @@ interface RawDevice {
   requestedByUserId?: Types.ObjectId | null;
   linkedByUserId?: Types.ObjectId | null;
   linkedAt?: Date | null;
+  compromisedAt?: Date | null;
+  compromisedByUserId?: Types.ObjectId | null;
   revokedAt?: Date | null;
   revocationId?: Types.ObjectId | null;
   createdAt?: unknown;
@@ -37,12 +39,16 @@ interface RawCredential {
   deviceId: Types.ObjectId;
   fingerprint: string;
   status: string;
+  revokedAt?: Date | null;
+  revocationId?: Types.ObjectId | null;
 }
 
 interface RawRevocation {
   _id: Types.ObjectId;
   targetType: string;
   deviceId: Types.ObjectId;
+  credentialId?: Types.ObjectId | null;
+  revokedAt?: Date | null;
 }
 
 interface PlannedCredential {
@@ -68,6 +74,7 @@ export interface DeviceMigrationReport {
   orphanCredentialIds: string[];
   devicesWithoutCredentialIds: string[];
   inconsistentStateDeviceIds: string[];
+  inconsistentRevocationIds: string[];
   legacyDevicesMissingCreatedAtIds: string[];
   /** Non-blocking: history that cannot be reconstructed and is left null, never invented. */
   insufficientLinkHistoryDeviceIds: string[];
@@ -107,6 +114,8 @@ async function analyze(db: MongoDb): Promise<{
             requestedByUserId: 1,
             linkedByUserId: 1,
             linkedAt: 1,
+            compromisedAt: 1,
+            compromisedByUserId: 1,
             revokedAt: 1,
             revocationId: 1,
             createdAt: 1,
@@ -116,11 +125,26 @@ async function analyze(db: MongoDb): Promise<{
       .toArray(),
     db
       .collection<RawCredential>(DeviceCredentialModel.collection.name)
-      .find({}, { projection: { _id: 1, deviceId: 1, fingerprint: 1, status: 1 } })
+      .find(
+        {},
+        {
+          projection: {
+            _id: 1,
+            deviceId: 1,
+            fingerprint: 1,
+            status: 1,
+            revokedAt: 1,
+            revocationId: 1,
+          },
+        },
+      )
       .toArray(),
     db
       .collection<RawRevocation>(DeviceRevocationModel.collection.name)
-      .find({ targetType: 'DEVICE' }, { projection: { _id: 1, targetType: 1, deviceId: 1 } })
+      .find(
+        {},
+        { projection: { _id: 1, targetType: 1, deviceId: 1, credentialId: 1, revokedAt: 1 } },
+      )
       .toArray(),
     findCriticalDeviceIndexIssues(db),
     isDeviceFoundationMigrationRecorded(db),
@@ -138,6 +162,7 @@ async function analyze(db: MongoDb): Promise<{
     orphanCredentialIds: [],
     devicesWithoutCredentialIds: [],
     inconsistentStateDeviceIds: [],
+    inconsistentRevocationIds: [],
     legacyDevicesMissingCreatedAtIds: [],
     insufficientLinkHistoryDeviceIds: [],
     missingOrInvalidIndexIssues: indexIssues,
@@ -146,18 +171,168 @@ async function analyze(db: MongoDb): Promise<{
     blockingReasons: [],
   };
 
-  const deviceIds = new Set(devices.map((device) => String(device._id)));
+  const deviceById = new Map(devices.map((device) => [String(device._id), device]));
+  const deviceIds = new Set(deviceById.keys());
+  const credentialById = new Map(
+    credentials.map((credential) => [String(credential._id), credential]),
+  );
+  const revocationById = new Map(
+    revocations.map((revocation) => [String(revocation._id), revocation]),
+  );
+
   const credentialsByDevice = new Map<string, RawCredential[]>();
   const credentialOwnerByFingerprint = new Map<string, string>();
+  const credentialOwnersByRevocationId = new Map<string, Set<string>>();
+  const inconsistentDeviceSet = new Set<string>();
+  const inconsistentRevocationSet = new Set<string>();
+
   for (const credential of credentials) {
     const owner = String(credential.deviceId);
     if (!deviceIds.has(owner)) report.orphanCredentialIds.push(String(credential._id));
     credentialsByDevice.set(owner, [...(credentialsByDevice.get(owner) ?? []), credential]);
     credentialOwnerByFingerprint.set(credential.fingerprint, owner);
+    if (credential.revocationId instanceof Types.ObjectId) {
+      const revKey = String(credential.revocationId);
+      const set = credentialOwnersByRevocationId.get(revKey) ?? new Set<string>();
+      set.add(`${owner}:${String(credential._id)}`);
+      credentialOwnersByRevocationId.set(revKey, set);
+    }
   }
-  const deviceRevocationByDevice = new Map(
-    revocations.map((revocation) => [String(revocation.deviceId), revocation]),
-  );
+
+  for (const [revKey, entries] of credentialOwnersByRevocationId.entries()) {
+    if (entries.size > 1) {
+      inconsistentRevocationSet.add(revKey);
+      for (const entry of entries) {
+        const ownerId = entry.split(':')[0]!;
+        if (deviceIds.has(ownerId)) inconsistentDeviceSet.add(ownerId);
+      }
+    }
+  }
+
+  const deviceRevocationByDevice = new Map<string, RawRevocation>();
+  const seenDeviceRevocationTargets = new Set<string>();
+  const seenCredentialRevocationTargets = new Set<string>();
+
+  for (const revocation of revocations) {
+    const revId = String(revocation._id);
+    const revDeviceId =
+      revocation.deviceId instanceof Types.ObjectId ? String(revocation.deviceId) : '';
+    const ownerDevice = deviceById.get(revDeviceId);
+    if (!ownerDevice || !(revocation.revokedAt instanceof Date)) {
+      inconsistentRevocationSet.add(revId);
+      if (ownerDevice) inconsistentDeviceSet.add(revDeviceId);
+      continue;
+    }
+
+    if (revocation.targetType === 'DEVICE') {
+      if (
+        (revocation.credentialId !== undefined && revocation.credentialId !== null) ||
+        seenDeviceRevocationTargets.has(revDeviceId) ||
+        ownerDevice.status !== 'REVOKED' ||
+        !(ownerDevice.revocationId instanceof Types.ObjectId) ||
+        !ownerDevice.revocationId.equals(revocation._id)
+      ) {
+        inconsistentRevocationSet.add(revId);
+        inconsistentDeviceSet.add(revDeviceId);
+      } else {
+        seenDeviceRevocationTargets.add(revDeviceId);
+        deviceRevocationByDevice.set(revDeviceId, revocation);
+      }
+    } else if (revocation.targetType === 'CREDENTIAL') {
+      if (!(revocation.credentialId instanceof Types.ObjectId)) {
+        inconsistentRevocationSet.add(revId);
+        inconsistentDeviceSet.add(revDeviceId);
+        continue;
+      }
+      const credKey = String(revocation.credentialId);
+      const targetCred = credentialById.get(credKey);
+      if (
+        seenCredentialRevocationTargets.has(credKey) ||
+        !targetCred ||
+        !targetCred.deviceId.equals(revocation.deviceId) ||
+        targetCred.status !== 'REVOKED' ||
+        !(targetCred.revocationId instanceof Types.ObjectId) ||
+        !targetCred.revocationId.equals(revocation._id)
+      ) {
+        inconsistentRevocationSet.add(revId);
+        inconsistentDeviceSet.add(revDeviceId);
+        if (targetCred && deviceIds.has(String(targetCred.deviceId))) {
+          inconsistentDeviceSet.add(String(targetCred.deviceId));
+        }
+      } else {
+        seenCredentialRevocationTargets.add(credKey);
+      }
+    } else {
+      inconsistentRevocationSet.add(revId);
+      inconsistentDeviceSet.add(revDeviceId);
+    }
+  }
+
+  for (const credential of credentials) {
+    const ownerId = String(credential.deviceId);
+    const ownerDevice = deviceById.get(ownerId);
+    const hasRevokedAt = credential.revokedAt !== undefined && credential.revokedAt !== null;
+    const hasRevocationId =
+      credential.revocationId !== undefined && credential.revocationId !== null;
+
+    if (credential.status === 'ACTIVE') {
+      if (hasRevokedAt || hasRevocationId) {
+        if (ownerDevice) inconsistentDeviceSet.add(ownerId);
+        if (credential.revocationId instanceof Types.ObjectId) {
+          inconsistentRevocationSet.add(String(credential.revocationId));
+        }
+      }
+      continue;
+    }
+
+    if (credential.status !== 'REVOKED') {
+      if (ownerDevice) inconsistentDeviceSet.add(ownerId);
+      continue;
+    }
+
+    if (
+      !(credential.revokedAt instanceof Date) ||
+      !(credential.revocationId instanceof Types.ObjectId)
+    ) {
+      if (ownerDevice) inconsistentDeviceSet.add(ownerId);
+      continue;
+    }
+
+    const linkedRev = revocationById.get(String(credential.revocationId));
+    if (
+      !linkedRev ||
+      !(linkedRev.deviceId instanceof Types.ObjectId) ||
+      !linkedRev.deviceId.equals(credential.deviceId)
+    ) {
+      if (ownerDevice) inconsistentDeviceSet.add(ownerId);
+      inconsistentRevocationSet.add(String(credential.revocationId));
+      continue;
+    }
+
+    if (linkedRev.targetType === 'CREDENTIAL') {
+      if (
+        !(linkedRev.credentialId instanceof Types.ObjectId) ||
+        !linkedRev.credentialId.equals(credential._id)
+      ) {
+        if (ownerDevice) inconsistentDeviceSet.add(ownerId);
+        inconsistentRevocationSet.add(String(credential.revocationId));
+      }
+    } else if (linkedRev.targetType === 'DEVICE') {
+      if (
+        (linkedRev.credentialId !== undefined && linkedRev.credentialId !== null) ||
+        !ownerDevice ||
+        ownerDevice.status !== 'REVOKED' ||
+        !(ownerDevice.revocationId instanceof Types.ObjectId) ||
+        !ownerDevice.revocationId.equals(linkedRev._id)
+      ) {
+        if (ownerDevice) inconsistentDeviceSet.add(ownerId);
+        inconsistentRevocationSet.add(String(credential.revocationId));
+      }
+    } else {
+      if (ownerDevice) inconsistentDeviceSet.add(ownerId);
+      inconsistentRevocationSet.add(String(credential.revocationId));
+    }
+  }
 
   const candidates: PlannedCredential[] = [];
   const legacyFingerprintOwners = new Map<string, string[]>();
@@ -173,13 +348,33 @@ async function analyze(db: MongoDb): Promise<{
       revocation._id.equals(device.revocationId) &&
       device.revokedAt instanceof Date;
 
+    const hasCompromiseFields = device.compromisedAt !== undefined && device.compromisedAt !== null;
+    const hasCompromiseActor =
+      device.compromisedByUserId !== undefined && device.compromisedByUserId !== null;
+
     const inconsistent =
       !KNOWN_STATUSES.has(device.status) ||
       activeCount > 1 ||
-      (device.status === 'PENDING' && !device.vehicleId) ||
-      (device.status === 'ACTIVE' && (!device.vehicleId || !device.linkedByUserId)) ||
-      (device.status === 'REVOKED' && (!revokedWithEvidence || activeCount > 0));
-    if (inconsistent) report.inconsistentStateDeviceIds.push(id);
+      inconsistentDeviceSet.has(id) ||
+      (device.status === 'PENDING' &&
+        (!device.vehicleId || hasCompromiseFields || hasCompromiseActor)) ||
+      (device.status === 'ACTIVE' &&
+        (!device.vehicleId ||
+          !device.linkedByUserId ||
+          hasCompromiseFields ||
+          hasCompromiseActor)) ||
+      (device.status === 'COMPROMISED' &&
+        (!device.vehicleId ||
+          !(device.compromisedAt instanceof Date) ||
+          activeCount > 0 ||
+          !!device.revokedAt ||
+          !!device.revocationId ||
+          !!revocation)) ||
+      (device.status === 'REVOKED' &&
+        (!revokedWithEvidence ||
+          activeCount > 0 ||
+          (hasCompromiseActor && !(device.compromisedAt instanceof Date))));
+    if (inconsistent) inconsistentDeviceSet.add(id);
     if (
       (device.status === 'PENDING' && !device.requestedByUserId) ||
       (device.status === 'ACTIVE' && !(device.linkedAt instanceof Date))
@@ -250,6 +445,9 @@ async function analyze(db: MongoDb): Promise<{
     }
   }
 
+  report.inconsistentStateDeviceIds = [...inconsistentDeviceSet];
+  report.inconsistentRevocationIds = [...inconsistentRevocationSet];
+
   const blocking: Array<[string[], string]> = [
     [report.suspectedPrivateKeyDeviceIds, 'legacy device(s) store suspected private key material'],
     [report.invalidLegacyKeyDeviceIds, 'legacy device(s) with an invalid public key'],
@@ -265,6 +463,10 @@ async function analyze(db: MongoDb): Promise<{
     [report.orphanCredentialIds, 'orphan credential(s) without a device'],
     [report.devicesWithoutCredentialIds, 'device(s) without any credential or legacy key'],
     [report.inconsistentStateDeviceIds, 'device(s) with inconsistent state or revocation evidence'],
+    [
+      report.inconsistentRevocationIds,
+      'revocation reference(s) or record(s) that are missing, duplicated, orphaned, or mismatched',
+    ],
     [
       report.legacyDevicesMissingCreatedAtIds,
       'legacy device(s) without createdAt; activation dates cannot be invented',
@@ -362,13 +564,11 @@ async function recordMigration(db: MongoDb, now: Date): Promise<void> {
 }
 
 /**
- * Explicit, idempotent TKT-014 migration:
+ * Explicit, idempotent Device schema & credential migration:
  * 1. Aborts without mutations when the preflight finds anything not verifiably resolvable.
  * 2. Creates missing collections and declared indexes (never drops or syncs indexes).
- * 3. Creates one credential per legacy key with $setOnInsert. Revoked devices only receive a
- *    REVOKED credential backed by their existing revocation record.
- * 4. Postflight: re-inspects, asserts critical indexes and records the migration marker.
- * Legacy `publicKey`/`algorithm` fields are left untouched on Device and never used to authorize.
+ * 3. Creates one credential per legacy key with $setOnInsert without touching historical documents.
+ * 4. Postflight: re-inspects, asserts all critical indexes and records the migration marker.
  */
 export async function applyDeviceFoundationMigration(
   db: MongoDb,
@@ -398,16 +598,31 @@ export async function applyDeviceFoundationMigration(
     await options.onStep?.('after_credential');
   }
 
-  const postflight = (await analyze(db)).report;
-  if (!postflight.canMigrateSafely || postflight.legacyDevicesPendingCredential.length > 0) {
-    throw new DeviceMigrationBlockedError(
-      'Device migration postflight failed; migration marker was not recorded',
-      postflight,
-    );
-  }
-  await assertCriticalDeviceIndexes(db);
+  const postflight = await inspectDeviceMigrationPostflight(db, { requireMarker: false });
   await recordMigration(db, now);
   return { ...postflight, migrationRecorded: true };
+}
+
+/**
+ * Explicit read-only postflight verification: re-runs structural analysis and asserts every
+ * critical index (including TKT-017 partial/keyset/TTL indexes and destructive-TTL prohibition)
+ * without mutating any document. Throws fail-closed if any requirement is not satisfied.
+ */
+export async function inspectDeviceMigrationPostflight(
+  db: MongoDb,
+  options: { requireMarker?: boolean } = {},
+): Promise<DeviceMigrationReport> {
+  const requireMarker = options.requireMarker ?? true;
+  const postflight = (await analyze(db)).report;
+  if (
+    !postflight.canMigrateSafely ||
+    postflight.legacyDevicesPendingCredential.length > 0 ||
+    (requireMarker && !postflight.migrationRecorded)
+  ) {
+    throw new DeviceMigrationBlockedError('Device migration postflight failed', postflight);
+  }
+  await assertCriticalDeviceIndexes(db);
+  return postflight;
 }
 
 /**

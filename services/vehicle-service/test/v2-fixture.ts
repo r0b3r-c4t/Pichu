@@ -61,7 +61,12 @@ export function v2Headers(
   body: Buffer,
   method: string,
   target: string,
-  options: { deadlineMsFromNow?: number; requestId?: string; authorization?: string } = {},
+  options: {
+    deadlineMsFromNow?: number;
+    requestId?: string;
+    authorization?: string;
+    idempotencyKey?: string;
+  } = {},
 ): Record<string, string> {
   const now = Date.now();
   const deadline = now + (options.deadlineMsFromNow ?? 5000);
@@ -75,6 +80,7 @@ export function v2Headers(
     'x-nonce': generateNonce(),
     'x-request-id': options.requestId ?? `req-${generateNonce()}`,
     'x-internal-deadline': String(deadline),
+    ...(options.idempotencyKey !== undefined ? { 'idempotency-key': options.idempotencyKey } : {}),
     ...(options.authorization ? { authorization: options.authorization } : {}),
     ...(body.length ? { 'content-type': 'application/json' as const } : {}),
   };
