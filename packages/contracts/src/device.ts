@@ -830,3 +830,384 @@ export const vehicleDeviceRevocationListResponseSchema = z.strictObject({
 export type VehicleDeviceRevocationListResponse = z.infer<
   typeof vehicleDeviceRevocationListResponseSchema
 >;
+
+/**
+ * `pichu-device-capabilities-v1`: capability manifests are authenticated declarations signed by
+ * the device's current Ed25519 credential. They are not physical hardware certification.
+ */
+export const DEVICE_CAPABILITIES_PROTOCOL_VERSION = 'pichu-device-capabilities-v1' as const;
+
+export const DEVICE_CAPABILITY_KINDS = ['SUNROOF'] as const;
+export type DeviceCapabilityKind = (typeof DEVICE_CAPABILITY_KINDS)[number];
+export const deviceCapabilityKindSchema = z.enum(DEVICE_CAPABILITY_KINDS);
+
+/** Union of every action known to any capability kind, in ASCII order. */
+export const DEVICE_CAPABILITY_ACTIONS = ['CLOSE', 'OPEN', 'STOP'] as const;
+export type DeviceCapabilityAction = (typeof DEVICE_CAPABILITY_ACTIONS)[number];
+export const deviceCapabilityActionSchema = z.enum(DEVICE_CAPABILITY_ACTIONS);
+
+/** Closed per-kind action catalogue; actions outside it are rejected, absent ones are never inferred. */
+export const DEVICE_CAPABILITY_ACTIONS_BY_KIND: Readonly<
+  Record<DeviceCapabilityKind, readonly DeviceCapabilityAction[]>
+> = Object.freeze({ SUNROOF: Object.freeze(['CLOSE', 'OPEN', 'STOP'] as const) });
+
+export const DEVICE_CAPABILITY_LIMITS = {
+  capabilities: 16,
+  configSchemaVersions: 16,
+  actions: DEVICE_CAPABILITY_ACTIONS.length,
+  version: 65535,
+  canonicalMessageBytes: 8192,
+  batchDevices: 50,
+} as const;
+
+export const DEVICE_CAPABILITY_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+export const DEVICE_CAPABILITY_EVIDENCE_VALIDITY_MS = 30 * 24 * 60 * 60 * 1000;
+
+export const DEVICE_CAPABILITY_EVIDENCE_ASSURANCE = 'AUTHENTICATED_DEVICE_DECLARATION' as const;
+
+export const deviceCapabilityKeySchema = z
+  .string()
+  .regex(/^[a-z][a-z0-9_.-]{0,63}$/, 'Invalid capability key');
+export const deviceCapabilityFirmwareVersionSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/, 'Invalid capability firmware version');
+export const deviceCapabilityVersionSchema = z
+  .number()
+  .int()
+  .min(1)
+  .max(DEVICE_CAPABILITY_LIMITS.version);
+export const deviceCapabilityManifestSequenceSchema = z
+  .number()
+  .int()
+  .min(1)
+  .max(Number.MAX_SAFE_INTEGER);
+
+function isStrictlyAscending<T extends string | number>(values: readonly T[]): boolean {
+  for (let index = 1; index < values.length; index += 1) {
+    if (!((values[index - 1] as T) < (values[index] as T))) return false;
+  }
+  return true;
+}
+
+export const deviceCapabilityDeclarationSchema = z
+  .strictObject({
+    capabilityKey: deviceCapabilityKeySchema,
+    kind: deviceCapabilityKindSchema,
+    capabilityVersion: deviceCapabilityVersionSchema,
+    supportedConfigSchemaVersions: z
+      .array(deviceCapabilityVersionSchema)
+      .min(1)
+      .max(DEVICE_CAPABILITY_LIMITS.configSchemaVersions),
+    supportedActions: z
+      .array(deviceCapabilityActionSchema)
+      .min(1)
+      .max(DEVICE_CAPABILITY_LIMITS.actions),
+  })
+  .superRefine((value, context) => {
+    if (!isStrictlyAscending(value.supportedConfigSchemaVersions)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['supportedConfigSchemaVersions'],
+        message: 'supportedConfigSchemaVersions must be unique and strictly ascending',
+      });
+    }
+    if (!isStrictlyAscending(value.supportedActions)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['supportedActions'],
+        message: 'supportedActions must be unique and in strictly ascending ASCII order',
+      });
+    }
+    const allowed: readonly string[] = DEVICE_CAPABILITY_ACTIONS_BY_KIND[value.kind] ?? [];
+    if (value.supportedActions.some((action) => !allowed.includes(action))) {
+      context.addIssue({
+        code: 'custom',
+        path: ['supportedActions'],
+        message: 'supportedActions contains an action not supported by this capability kind',
+      });
+    }
+  });
+export type DeviceCapabilityDeclaration = z.infer<typeof deviceCapabilityDeclarationSchema>;
+
+/** Capability list in strictly ascending ASCII `capabilityKey` order; empty means explicit withdrawal. */
+export const deviceCapabilityListSchema = z
+  .array(deviceCapabilityDeclarationSchema)
+  .max(DEVICE_CAPABILITY_LIMITS.capabilities)
+  .refine((capabilities) => isStrictlyAscending(capabilities.map((item) => item.capabilityKey)), {
+    message: 'capabilities must have unique capabilityKey values in strictly ascending ASCII order',
+  });
+
+/** Device-signed manifest body. `manifestSequence` is the exact value issued by the server. */
+export const deviceCapabilityManifestSchema = z.strictObject({
+  manifestSequence: deviceCapabilityManifestSequenceSchema,
+  protocolVersion: deviceCapabilityVersionSchema,
+  firmwareVersion: deviceCapabilityFirmwareVersionSchema,
+  capabilities: deviceCapabilityListSchema,
+});
+export type DeviceCapabilityManifest = z.infer<typeof deviceCapabilityManifestSchema>;
+
+/** Public capability challenge request (`POST .../devices/:deviceId/capabilities/challenge`). */
+export const publicDeviceCapabilityChallengeRequestSchema = z.strictObject({});
+export type PublicDeviceCapabilityChallengeRequest = z.infer<
+  typeof publicDeviceCapabilityChallengeRequestSchema
+>;
+
+/** Gateway -> Vehicle capability challenge request. */
+export const internalVehicleDeviceCapabilityChallengeRequestSchema = z.strictObject({
+  userId: objectIdSchema,
+});
+export type InternalVehicleDeviceCapabilityChallengeRequest = z.infer<
+  typeof internalVehicleDeviceCapabilityChallengeRequestSchema
+>;
+
+/** Vehicle -> Device capability challenge creation request. */
+export const internalDeviceCapabilityChallengeCreateRequestSchema = z.strictObject({
+  vehicleId: objectIdSchema,
+  userId: objectIdSchema,
+  membershipId: objectIdSchema,
+  expectedCredentialId: objectIdSchema,
+});
+export type InternalDeviceCapabilityChallengeCreateRequest = z.infer<
+  typeof internalDeviceCapabilityChallengeCreateRequestSchema
+>;
+
+/**
+ * Authoritative capability challenge payload so the ESP32 can build the exact canonical
+ * `pichu-device-capabilities-v1` message, including the server-assigned `manifestSequence`.
+ */
+export const deviceCapabilityChallengeSchema = z.strictObject({
+  protocol: z.literal(DEVICE_CAPABILITIES_PROTOCOL_VERSION),
+  challengeId: objectIdSchema,
+  deviceId: objectIdSchema,
+  vehicleId: objectIdSchema,
+  actorUserId: objectIdSchema,
+  actorMembershipId: objectIdSchema,
+  credentialId: objectIdSchema,
+  credentialFingerprint: deviceFingerprintSchema,
+  manifestSequence: deviceCapabilityManifestSequenceSchema,
+  challenge: deviceChallengeNonceSchema,
+  expiresAt: z.string().datetime({ offset: true }),
+});
+export type DeviceCapabilityChallenge = z.infer<typeof deviceCapabilityChallengeSchema>;
+
+export const internalDeviceCapabilityChallengeResponseSchema = z.strictObject({
+  data: deviceCapabilityChallengeSchema,
+});
+export type InternalDeviceCapabilityChallengeResponse = z.infer<
+  typeof internalDeviceCapabilityChallengeResponseSchema
+>;
+
+/** Public signed manifest confirmation (`POST .../devices/:deviceId/capabilities`). */
+export const publicDeviceCapabilityManifestConfirmRequestSchema = z.strictObject({
+  challengeId: objectIdSchema,
+  challenge: deviceChallengeNonceSchema,
+  manifest: deviceCapabilityManifestSchema,
+  signature: deviceEd25519SignatureSchema,
+});
+export type PublicDeviceCapabilityManifestConfirmRequest = z.infer<
+  typeof publicDeviceCapabilityManifestConfirmRequestSchema
+>;
+
+/** Gateway -> Vehicle signed manifest confirmation. */
+export const internalVehicleDeviceCapabilityManifestConfirmRequestSchema =
+  publicDeviceCapabilityManifestConfirmRequestSchema.extend({
+    userId: objectIdSchema,
+  });
+export type InternalVehicleDeviceCapabilityManifestConfirmRequest = z.infer<
+  typeof internalVehicleDeviceCapabilityManifestConfirmRequestSchema
+>;
+
+/** Vehicle -> Device signed manifest confirmation. */
+export const internalDeviceCapabilityManifestConfirmRequestSchema =
+  publicDeviceCapabilityManifestConfirmRequestSchema.extend({
+    vehicleId: objectIdSchema,
+    userId: objectIdSchema,
+    membershipId: objectIdSchema,
+  });
+export type InternalDeviceCapabilityManifestConfirmRequest = z.infer<
+  typeof internalDeviceCapabilityManifestConfirmRequestSchema
+>;
+
+export const DEVICE_CAPABILITY_EVIDENCE_STATUSES = [
+  'UNATTESTED',
+  'VERIFIED',
+  'EXPIRED',
+  'UNVERIFIABLE',
+  'INVALIDATED',
+] as const;
+export type DeviceCapabilityEvidenceStatus = (typeof DEVICE_CAPABILITY_EVIDENCE_STATUSES)[number];
+export const deviceCapabilityEvidenceStatusSchema = z.enum(DEVICE_CAPABILITY_EVIDENCE_STATUSES);
+
+export const DEVICE_CAPABILITY_INVALIDATION_REASONS = [
+  'DEVICE_REVOKED',
+  'DEVICE_COMPROMISED',
+  'CREDENTIAL_REVOKED',
+  'CREDENTIAL_ROTATED',
+] as const;
+export type DeviceCapabilityInvalidationReason =
+  (typeof DEVICE_CAPABILITY_INVALIDATION_REASONS)[number];
+export const deviceCapabilityInvalidationReasonSchema = z.enum(
+  DEVICE_CAPABILITY_INVALIDATION_REASONS,
+);
+
+/** Verified manifest as persisted; never contains actor identifiers, challenge or signature. */
+export const deviceCapabilityManifestRecordSchema = z.strictObject({
+  manifestId: objectIdSchema,
+  manifestSequence: deviceCapabilityManifestSequenceSchema,
+  protocolVersion: deviceCapabilityVersionSchema,
+  firmwareVersion: deviceCapabilityFirmwareVersionSchema,
+  capabilities: deviceCapabilityListSchema,
+  credentialId: objectIdSchema,
+  credentialFingerprint: deviceFingerprintSchema,
+  verifiedAt: z.string().datetime({ offset: true }),
+  expiresAt: z.string().datetime({ offset: true }),
+});
+export type DeviceCapabilityManifestRecord = z.infer<typeof deviceCapabilityManifestRecordSchema>;
+
+/**
+ * Live capability evidence. Only `VERIFIED` (`operational: true`) is current operational
+ * evidence; `manifest` on any other status is historical context only.
+ */
+export const deviceCapabilityEvidenceSchema = z
+  .strictObject({
+    assurance: z.literal(DEVICE_CAPABILITY_EVIDENCE_ASSURANCE),
+    status: deviceCapabilityEvidenceStatusSchema,
+    operational: z.boolean(),
+    manifest: deviceCapabilityManifestRecordSchema.nullable(),
+    invalidationReason: deviceCapabilityInvalidationReasonSchema.nullable(),
+    invalidatedAt: z.string().datetime({ offset: true }).nullable(),
+    evaluatedAt: z.string().datetime({ offset: true }),
+  })
+  .refine(
+    (value) => {
+      const invalidated = value.status === 'INVALIDATED';
+      if (value.operational !== (value.status === 'VERIFIED')) return false;
+      if ((value.status === 'UNATTESTED') !== (value.manifest === null)) return false;
+      if (invalidated !== (value.invalidationReason !== null)) return false;
+      if (invalidated !== (value.invalidatedAt !== null)) return false;
+      if (value.manifest === null) return true;
+      const expired = Date.parse(value.evaluatedAt) >= Date.parse(value.manifest.expiresAt);
+      if (value.status === 'VERIFIED' && expired) return false;
+      if (value.status === 'EXPIRED' && !expired) return false;
+      return true;
+    },
+    { message: 'Inconsistent capability evidence status, manifest, invalidation, or expiry' },
+  );
+export type DeviceCapabilityEvidence = z.infer<typeof deviceCapabilityEvidenceSchema>;
+
+/** Current selected credential of the device, as relevant to capability evidence. */
+export const deviceCapabilityCredentialStateSchema = z.strictObject({
+  credentialId: objectIdSchema,
+  fingerprint: deviceFingerprintSchema,
+  status: deviceCredentialEffectiveStatusSchema,
+  usable: z.boolean(),
+});
+export type DeviceCapabilityCredentialState = z.infer<typeof deviceCapabilityCredentialStateSchema>;
+
+/**
+ * Device capability state combining live device lifecycle, the current credential and evidence.
+ * Shared by Device internal reads, Vehicle public responses and future internal consumers.
+ */
+export const deviceCapabilitiesRecordSchema = z
+  .strictObject({
+    deviceId: objectIdSchema,
+    vehicleId: objectIdSchema,
+    deviceStatus: deviceStatusSchema,
+    deviceOperational: z.boolean(),
+    credential: deviceCapabilityCredentialStateSchema,
+    evidence: deviceCapabilityEvidenceSchema,
+  })
+  .refine(
+    (value) => {
+      const { evidence, credential } = value;
+      if (evidence.status === 'UNATTESTED' || evidence.status === 'INVALIDATED') return true;
+      const manifest = evidence.manifest;
+      if (manifest === null || value.deviceStatus !== 'ACTIVE') return false;
+      if (
+        manifest.credentialId !== credential.credentialId ||
+        manifest.credentialFingerprint !== credential.fingerprint
+      ) {
+        return false;
+      }
+      const usable = value.deviceOperational && credential.usable;
+      if (evidence.status === 'UNVERIFIABLE') return !usable;
+      return usable;
+    },
+    { message: 'Capability evidence is inconsistent with device or credential state' },
+  );
+export type DeviceCapabilitiesRecord = z.infer<typeof deviceCapabilitiesRecordSchema>;
+
+export const internalDeviceCapabilitiesResponseSchema = z.strictObject({
+  data: deviceCapabilitiesRecordSchema,
+});
+export type InternalDeviceCapabilitiesResponse = z.infer<
+  typeof internalDeviceCapabilitiesResponseSchema
+>;
+
+/** Bounded batch read (`POST /internal/vehicles/:vehicleId/devices/capabilities-batch`). */
+export const internalDeviceCapabilitiesBatchRequestSchema = z.strictObject({
+  deviceIds: z
+    .array(objectIdSchema)
+    .min(1)
+    .max(DEVICE_CAPABILITY_LIMITS.batchDevices)
+    .refine((ids) => new Set(ids).size === ids.length, {
+      message: 'deviceIds must be unique',
+    }),
+});
+export type InternalDeviceCapabilitiesBatchRequest = z.infer<
+  typeof internalDeviceCapabilitiesBatchRequestSchema
+>;
+
+/** One entry per requested id, in request order; foreign-vehicle devices are `found: false`. */
+export const internalDeviceCapabilitiesBatchItemSchema = z.discriminatedUnion('found', [
+  z.strictObject({
+    deviceId: objectIdSchema,
+    found: z.literal(true),
+    data: deviceCapabilitiesRecordSchema,
+  }),
+  z.strictObject({ deviceId: objectIdSchema, found: z.literal(false) }),
+]);
+export type InternalDeviceCapabilitiesBatchItem = z.infer<
+  typeof internalDeviceCapabilitiesBatchItemSchema
+>;
+
+export const internalDeviceCapabilitiesBatchResponseSchema = z.strictObject({
+  results: z
+    .array(internalDeviceCapabilitiesBatchItemSchema)
+    .max(DEVICE_CAPABILITY_LIMITS.batchDevices),
+});
+export type InternalDeviceCapabilitiesBatchResponse = z.infer<
+  typeof internalDeviceCapabilitiesBatchResponseSchema
+>;
+
+/**
+ * Immutable historical receipt of an accepted capability manifest. It records what was verified
+ * at that time and is never current evidence; consult `currentCapabilities` for live state.
+ */
+export const deviceCapabilityManifestReceiptSchema = z.strictObject({
+  operation: z.literal('CAPABILITY_MANIFEST_ATTESTATION'),
+  deviceId: objectIdSchema,
+  vehicleId: objectIdSchema,
+  manifestId: objectIdSchema,
+  challengeId: objectIdSchema,
+  manifestSequence: deviceCapabilityManifestSequenceSchema,
+  protocolVersion: deviceCapabilityVersionSchema,
+  firmwareVersion: deviceCapabilityFirmwareVersionSchema,
+  capabilities: deviceCapabilityListSchema,
+  credentialId: objectIdSchema,
+  credentialFingerprint: deviceFingerprintSchema,
+  supersededManifestId: objectIdSchema.nullable(),
+  verifiedAt: z.string().datetime({ offset: true }),
+  expiresAt: z.string().datetime({ offset: true }),
+});
+export type DeviceCapabilityManifestReceipt = z.infer<typeof deviceCapabilityManifestReceiptSchema>;
+
+export const internalDeviceCapabilityManifestConfirmResponseSchema = z.strictObject({
+  replayed: z.boolean(),
+  receipt: deviceCapabilityManifestReceiptSchema,
+  currentDevice: internalDeviceRecordSchema,
+  currentCapabilities: deviceCapabilitiesRecordSchema,
+});
+export type InternalDeviceCapabilityManifestConfirmResponse = z.infer<
+  typeof internalDeviceCapabilityManifestConfirmResponseSchema
+>;

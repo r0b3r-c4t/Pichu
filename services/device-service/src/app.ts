@@ -5,6 +5,9 @@ import {
   deviceIdempotencyKeySchema,
   deviceReferenceParamsSchema,
   deviceRegistrationRequestSchema,
+  internalDeviceCapabilitiesBatchRequestSchema,
+  internalDeviceCapabilityChallengeCreateRequestSchema,
+  internalDeviceCapabilityManifestConfirmRequestSchema,
   internalDeviceChallengeCreateRequestSchema,
   internalDeviceCollectionQuerySchema,
   internalDeviceCompromiseRequestSchema,
@@ -15,6 +18,7 @@ import {
   internalDeviceMetadataUpdateRequestSchema,
   internalDeviceRevocationCollectionQuerySchema,
   internalDeviceRevokeRequestSchema,
+  vehicleDeviceParamsSchema,
   vehicleParamsSchema,
 } from '@pichu/contracts';
 import { getInternalPrincipal, internalAuthPlugin } from '@pichu/internal-auth-adapters/fastify';
@@ -24,6 +28,12 @@ import type { ServerOptions } from 'node:https';
 import { assertDeviceDatabaseReady } from './database/bootstrap.js';
 import { docsRoutes } from './routes/docs.js';
 import { DevicePublicKeyError, parseDevicePublicKey } from './security/device-public-key.js';
+import {
+  confirmDeviceCapabilityManifest,
+  createDeviceCapabilityChallenge,
+  getDeviceCapabilities,
+  getDeviceCapabilitiesBatch,
+} from './services/device-capability.service.js';
 import {
   completeDeviceCredentialRotation,
   createDeviceCredentialRotationChallenge,
@@ -103,6 +113,14 @@ function handleDomainError(request: FastifyRequest, reply: FastifyReply, error: 
       );
     case 'INVALID_PROOF':
       return sendError(request, reply, 400, 'INVALID_PROOF', 'Invalid device proof');
+    case 'INVALID_CAPABILITY_MANIFEST':
+      return sendError(
+        request,
+        reply,
+        400,
+        'INVALID_CAPABILITY_MANIFEST',
+        'Invalid capability manifest',
+      );
     case 'INVALID_REVOCATION_REQUEST':
       return sendError(
         request,
@@ -144,6 +162,8 @@ function handleDomainError(request: FastifyRequest, reply: FastifyReply, error: 
     case 'DEVICE_COMPROMISED':
     case 'DEVICE_NOT_LINKABLE':
     case 'DEVICE_NOT_ROTATABLE':
+    case 'DEVICE_NOT_ATTESTABLE':
+    case 'INVALID_MANIFEST_SEQUENCE':
     case 'UNVERIFIABLE_ENROLLMENT_CONTEXT':
     case 'INVALID_CHALLENGE':
     case 'CREDENTIAL_UNAVAILABLE':
@@ -620,6 +640,134 @@ export function createApp(dependencies: DeviceAppDependencies = {}): FastifyInst
         }
       },
     );
+
+    scope.post<{ Params: { deviceId: string } }>(
+      '/internal/devices/:deviceId/capabilities/challenge',
+      { config: { internalOperation: 'deviceCapabilityChallenge' } },
+      async (request, reply) => {
+        const params = deviceReferenceParamsSchema.safeParse(request.params);
+        const body = internalDeviceCapabilityChallengeCreateRequestSchema.safeParse(request.body);
+        if (!params.success || !body.success) {
+          return sendError(
+            request,
+            reply,
+            400,
+            'VALIDATION_ERROR',
+            'Invalid capability challenge request',
+          );
+        }
+        try {
+          const data = await createDeviceCapabilityChallenge({
+            deviceId: params.data.deviceId,
+            vehicleId: body.data.vehicleId,
+            actorUserId: body.data.userId,
+            actorMembershipId: body.data.membershipId,
+            expectedCredentialId: body.data.expectedCredentialId,
+          });
+          return reply.code(201).send({ data });
+        } catch (error) {
+          return handleDomainError(request, reply, error);
+        }
+      },
+    );
+
+    scope.post<{ Params: { deviceId: string } }>(
+      '/internal/devices/:deviceId/capabilities',
+      { config: { internalOperation: 'deviceCapabilityManifestConfirm' } },
+      async (request, reply) => {
+        const principal = getInternalPrincipal(request);
+        if (!deviceIdempotencyKeySchema.safeParse(principal.idempotencyKey).success) {
+          return sendError(
+            request,
+            reply,
+            400,
+            'VALIDATION_ERROR',
+            'Missing or invalid Idempotency-Key header',
+          );
+        }
+        const params = deviceReferenceParamsSchema.safeParse(request.params);
+        const body = internalDeviceCapabilityManifestConfirmRequestSchema.safeParse(request.body);
+        if (!params.success || !body.success) {
+          return sendError(
+            request,
+            reply,
+            400,
+            'VALIDATION_ERROR',
+            'Invalid capability manifest request',
+          );
+        }
+        try {
+          const result = await confirmDeviceCapabilityManifest({
+            principal,
+            deviceId: params.data.deviceId,
+            vehicleId: body.data.vehicleId,
+            actorUserId: body.data.userId,
+            actorMembershipId: body.data.membershipId,
+            challengeId: body.data.challengeId,
+            challenge: body.data.challenge,
+            manifest: body.data.manifest,
+            signature: body.data.signature,
+          });
+          return reply.code(200).send({
+            replayed: result.replayed,
+            receipt: result.receipt,
+            currentDevice: result.currentDevice,
+            currentCapabilities: result.currentState,
+          });
+        } catch (error) {
+          return handleDomainError(request, reply, error);
+        }
+      },
+    );
+
+    scope.get<{ Params: { vehicleId: string; deviceId: string } }>(
+      '/internal/vehicles/:vehicleId/devices/:deviceId/capabilities',
+      { config: { internalOperation: 'deviceCapabilitiesRead' } },
+      async (request, reply) => {
+        const params = vehicleDeviceParamsSchema.safeParse(request.params);
+        const query = emptyQuerySchema.safeParse(request.query);
+        if (!params.success || !query.success) {
+          return sendError(request, reply, 400, 'VALIDATION_ERROR', 'Invalid capability request');
+        }
+        try {
+          const data = await getDeviceCapabilities(params.data);
+          if (!data) {
+            return sendError(request, reply, 404, 'DEVICE_NOT_FOUND', 'Device not found');
+          }
+          return reply.code(200).send({ data });
+        } catch (error) {
+          return handleDomainError(request, reply, error);
+        }
+      },
+    );
+
+    scope.post<{ Params: { vehicleId: string } }>(
+      '/internal/vehicles/:vehicleId/devices/capabilities-batch',
+      { config: { internalOperation: 'deviceCapabilitiesBatchRead' } },
+      async (request, reply) => {
+        const params = vehicleParamsSchema.safeParse(request.params);
+        const query = emptyQuerySchema.safeParse(request.query);
+        const body = internalDeviceCapabilitiesBatchRequestSchema.safeParse(request.body);
+        if (!params.success || !query.success || !body.success) {
+          return sendError(
+            request,
+            reply,
+            400,
+            'VALIDATION_ERROR',
+            'Invalid capability batch request',
+          );
+        }
+        try {
+          const results = await getDeviceCapabilitiesBatch({
+            vehicleId: params.data.vehicleId,
+            deviceIds: body.data.deviceIds,
+          });
+          return reply.code(200).send({ results });
+        } catch (error) {
+          return handleDomainError(request, reply, error);
+        }
+      },
+    );
   };
 
   if (dependencies.internalAuth) {
@@ -690,6 +838,26 @@ export function createApp(dependencies: DeviceAppDependencies = {}): FastifyInst
           method: 'GET',
           route: '/internal/devices/:deviceId/revocations',
           senders: ['vehicle-service'],
+        },
+        deviceCapabilityChallenge: {
+          method: 'POST',
+          route: '/internal/devices/:deviceId/capabilities/challenge',
+          senders: ['vehicle-service'],
+        },
+        deviceCapabilityManifestConfirm: {
+          method: 'POST',
+          route: '/internal/devices/:deviceId/capabilities',
+          senders: ['vehicle-service'],
+        },
+        deviceCapabilitiesRead: {
+          method: 'GET',
+          route: '/internal/vehicles/:vehicleId/devices/:deviceId/capabilities',
+          senders: ['vehicle-service', 'automation-service'],
+        },
+        deviceCapabilitiesBatchRead: {
+          method: 'POST',
+          route: '/internal/vehicles/:vehicleId/devices/capabilities-batch',
+          senders: ['automation-service'],
         },
       },
       routes: registerProtectedRoutes,

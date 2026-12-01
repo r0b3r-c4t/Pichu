@@ -57,6 +57,18 @@ export type CanonicalIdempotencyInput =
       readonly deviceId: string;
       readonly actorUserId: string;
       readonly actorMembershipId: string;
+    }
+  | {
+      readonly operationId: 'deviceCapabilityManifestConfirm';
+      readonly vehicleId: string;
+      readonly deviceId: string;
+      readonly actorUserId: string;
+      readonly actorMembershipId: string;
+      readonly challengeId: string;
+      readonly challenge: string;
+      /** Canonical manifest lines (`buildDeviceCapabilityManifestLines`), never raw JSON. */
+      readonly manifestLines: readonly string[];
+      readonly signature: string;
     };
 
 /**
@@ -102,6 +114,20 @@ export function computeCanonicalIdempotencyRequestHash(input: CanonicalIdempoten
         input.deviceId,
         input.actorUserId,
         input.actorMembershipId,
+      ];
+      break;
+    case 'deviceCapabilityManifestConfirm':
+      tuple = [
+        DEVICE_IDEMPOTENCY_HASH_VERSION,
+        input.operationId,
+        input.vehicleId,
+        input.deviceId,
+        input.actorUserId,
+        input.actorMembershipId,
+        input.challengeId,
+        sha256Hex(input.challenge),
+        sha256Hex(input.manifestLines.join('\n')),
+        sha256Hex(input.signature),
       ];
       break;
   }
@@ -156,12 +182,27 @@ export interface IdempotentMutationResult<TReceipt extends DeviceIdempotencyRece
   readonly currentDevice: InternalDeviceRecord;
 }
 
-async function resolveExistingIdempotentResult<TReceipt extends DeviceIdempotencyReceipt>(
+export interface IdempotentMutationResultWithState<
+  TReceipt extends DeviceIdempotencyReceipt,
+  TState,
+> extends IdempotentMutationResult<TReceipt> {
+  readonly currentState: TState;
+}
+
+/** Loads additional LIVE state in the same transaction snapshot as `currentDevice`. */
+export type LoadCurrentState<TState> = (
+  session: ClientSession,
+  now: Date,
+  currentDevice: InternalDeviceRecord,
+) => Promise<TState>;
+
+async function resolveExistingIdempotentResult<TReceipt extends DeviceIdempotencyReceipt, TState>(
   existing: DeviceIdempotencyRecord,
   context: IdempotentMutationContext<TReceipt>,
   session: ClientSession,
   now: Date,
-): Promise<IdempotentMutationResult<TReceipt>> {
+  loadCurrentState: LoadCurrentState<TState>,
+): Promise<IdempotentMutationResultWithState<TReceipt, TState>> {
   if (existing.expiresAt.getTime() <= now.getTime()) {
     throw conflict('Idempotency-Key retention window has expired');
   }
@@ -194,6 +235,7 @@ async function resolveExistingIdempotentResult<TReceipt extends DeviceIdempotenc
     replayed: true,
     receipt: parsedReceipt.data,
     currentDevice,
+    currentState: await loadCurrentState(session, now, currentDevice),
   };
 }
 
@@ -211,6 +253,25 @@ export async function executeIdempotentDeviceMutation<TReceipt extends DeviceIde
   mutate: (session: ClientSession, now: Date) => Promise<TReceipt>,
   options?: DeviceClockOptions,
 ): Promise<IdempotentMutationResult<TReceipt>> {
+  const { replayed, receipt, currentDevice } = await executeIdempotentDeviceMutationWithState(
+    context,
+    mutate,
+    async () => undefined,
+    options,
+  );
+  return { replayed, receipt, currentDevice };
+}
+
+/** Same as `executeIdempotentDeviceMutation`, also returning live `currentState`. */
+export async function executeIdempotentDeviceMutationWithState<
+  TReceipt extends DeviceIdempotencyReceipt,
+  TState,
+>(
+  context: IdempotentMutationContext<TReceipt>,
+  mutate: (session: ClientSession, now: Date) => Promise<TReceipt>,
+  loadCurrentState: LoadCurrentState<TState>,
+  options?: DeviceClockOptions,
+): Promise<IdempotentMutationResultWithState<TReceipt, TState>> {
   const idempotencyKey = requireAuthenticatedIdempotencyKey(context.principal);
   const keyFilter = {
     environment: context.principal.environment,
@@ -226,7 +287,7 @@ export async function executeIdempotentDeviceMutation<TReceipt extends DeviceIde
         .session(session)
         .lean<DeviceIdempotencyRecord>();
       if (existing) {
-        return resolveExistingIdempotentResult(existing, context, session, now);
+        return resolveExistingIdempotentResult(existing, context, session, now, loadCurrentState);
       }
 
       const receipt = await mutate(session, now);
@@ -264,6 +325,7 @@ export async function executeIdempotentDeviceMutation<TReceipt extends DeviceIde
         replayed: false,
         receipt: validatedReceipt,
         currentDevice,
+        currentState: await loadCurrentState(session, now, currentDevice),
       };
     });
   } catch (error) {
@@ -277,7 +339,7 @@ export async function executeIdempotentDeviceMutation<TReceipt extends DeviceIde
           .session(session)
           .lean<DeviceIdempotencyRecord>();
         if (!existing) throw error;
-        return resolveExistingIdempotentResult(existing, context, session, now);
+        return resolveExistingIdempotentResult(existing, context, session, now, loadCurrentState);
       });
     }
     throw error;

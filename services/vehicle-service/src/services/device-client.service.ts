@@ -6,6 +6,9 @@ import {
   deviceDetailSchema,
   deviceRegistrationResponseSchema,
   deviceRevocationHistoryItemSchema,
+  internalDeviceCapabilitiesResponseSchema,
+  internalDeviceCapabilityChallengeResponseSchema,
+  internalDeviceCapabilityManifestConfirmResponseSchema,
   internalDeviceChallengeResponseSchema,
   internalDeviceCollectionResponseSchema,
   internalDeviceCompromiseResponseSchema,
@@ -15,6 +18,10 @@ import {
   internalDeviceDetailResponseSchema,
   internalDeviceRevocationCollectionResponseSchema,
   type DeviceAdministrativeRevocationReason,
+  type DeviceCapabilitiesRecord,
+  type DeviceCapabilityChallenge,
+  type DeviceCapabilityManifest,
+  type DeviceCapabilityManifestReceipt,
   type DeviceCompromiseReceipt,
   type DeviceCredentialRevocationReason,
   type DeviceCredentialRevocationReceipt,
@@ -55,6 +62,9 @@ export type UpstreamDeviceErrorCode =
   | 'DEVICE_COMPROMISED'
   | 'DEVICE_NOT_LINKABLE'
   | 'DEVICE_NOT_ROTATABLE'
+  | 'DEVICE_NOT_ATTESTABLE'
+  | 'INVALID_CAPABILITY_MANIFEST'
+  | 'INVALID_MANIFEST_SEQUENCE'
   | 'UNVERIFIABLE_ENROLLMENT_CONTEXT'
   | 'INVALID_CHALLENGE'
   | 'CREDENTIAL_UNAVAILABLE'
@@ -78,6 +88,9 @@ const upstreamErrorEnvelopeSchema = z.object({
     'DEVICE_COMPROMISED',
     'DEVICE_NOT_LINKABLE',
     'DEVICE_NOT_ROTATABLE',
+    'DEVICE_NOT_ATTESTABLE',
+    'INVALID_CAPABILITY_MANIFEST',
+    'INVALID_MANIFEST_SEQUENCE',
     'UNVERIFIABLE_ENROLLMENT_CONTEXT',
     'INVALID_CHALLENGE',
     'CREDENTIAL_UNAVAILABLE',
@@ -422,6 +435,57 @@ export interface DeviceServiceClient {
     afterRevokedAt?: string;
     afterId?: string;
   }): Promise<{ items: DeviceRevocationHistoryItem[]; hasMore: boolean }>;
+  createCapabilityChallenge(input: {
+    deviceId: string;
+    vehicleId: string;
+    userId: string;
+    membershipId: string;
+    expectedCredentialId: string;
+    expectedFingerprint: string;
+  }): Promise<DeviceCapabilityChallenge>;
+  confirmCapabilityManifest(input: {
+    deviceId: string;
+    vehicleId: string;
+    userId: string;
+    membershipId: string;
+    challengeId: string;
+    challenge: string;
+    manifest: DeviceCapabilityManifest;
+    signature: string;
+    idempotencyKey: string;
+  }): Promise<VerifiedCapabilityManifestOutcome>;
+  getDeviceCapabilities(input: {
+    deviceId: string;
+    vehicleId: string;
+  }): Promise<DeviceCapabilitiesRecord | null>;
+}
+
+export interface VerifiedCapabilityManifestOutcome extends VerifiedIdempotentMutationOutcome<DeviceCapabilityManifestReceipt> {
+  /** Live capability evidence read in the same Device transaction as `currentSnapshot`. */
+  readonly currentCapabilities: DeviceCapabilitiesRecord;
+}
+
+function sameCapabilities(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function assertCapabilitiesMatchSnapshot(
+  capabilities: DeviceCapabilitiesRecord,
+  snapshot: VerifiedDeviceSnapshot,
+): void {
+  const { record } = snapshot;
+  if (
+    capabilities.deviceId !== record.deviceId ||
+    capabilities.vehicleId !== record.vehicleId ||
+    capabilities.deviceStatus !== record.status ||
+    capabilities.deviceOperational !== record.operational ||
+    capabilities.credential.credentialId !== record.credential.credentialId ||
+    capabilities.credential.fingerprint !== record.credential.fingerprint ||
+    capabilities.credential.status !== record.credential.status ||
+    capabilities.credential.usable !== record.credential.usable
+  ) {
+    throw protocolError('Capability evidence does not match the live device snapshot');
+  }
 }
 
 export function createDeviceServiceClient(
@@ -862,6 +926,117 @@ export function createDeviceServiceClient(
         return publicItem.data;
       });
       return { items, hasMore: parsed.data.hasMore };
+    },
+
+    async createCapabilityChallenge(input) {
+      const response = await callDevice(
+        'POST',
+        `/internal/devices/${input.deviceId}/capabilities/challenge`,
+        {
+          vehicleId: input.vehicleId,
+          userId: input.userId,
+          membershipId: input.membershipId,
+          expectedCredentialId: input.expectedCredentialId,
+        },
+      );
+      if (response.status !== 201) throwForNon2xx(response);
+      const parsed = internalDeviceCapabilityChallengeResponseSchema.safeParse(response.body);
+      if (
+        !parsed.success ||
+        parsed.data.data.deviceId !== input.deviceId ||
+        parsed.data.data.vehicleId !== input.vehicleId ||
+        parsed.data.data.actorUserId !== input.userId ||
+        parsed.data.data.actorMembershipId !== input.membershipId ||
+        parsed.data.data.credentialId !== input.expectedCredentialId ||
+        parsed.data.data.credentialFingerprint !== input.expectedFingerprint
+      ) {
+        throw protocolError('Invalid capability challenge response from Device');
+      }
+      return parsed.data.data;
+    },
+
+    async confirmCapabilityManifest(input) {
+      const response = await callDevice(
+        'POST',
+        `/internal/devices/${input.deviceId}/capabilities`,
+        {
+          vehicleId: input.vehicleId,
+          userId: input.userId,
+          membershipId: input.membershipId,
+          challengeId: input.challengeId,
+          challenge: input.challenge,
+          manifest: input.manifest,
+          signature: input.signature,
+        },
+        input.idempotencyKey,
+      );
+      if (response.status !== 200) throwForNon2xx(response);
+      const parsed = internalDeviceCapabilityManifestConfirmResponseSchema.safeParse(response.body);
+      if (!parsed.success) {
+        throw protocolError('Invalid capability manifest response from Device');
+      }
+      const { replayed, receipt, currentDevice, currentCapabilities } = parsed.data;
+      if (
+        receipt.operation !== 'CAPABILITY_MANIFEST_ATTESTATION' ||
+        receipt.deviceId !== input.deviceId ||
+        receipt.vehicleId !== input.vehicleId ||
+        receipt.challengeId !== input.challengeId ||
+        receipt.manifestSequence !== input.manifest.manifestSequence ||
+        receipt.protocolVersion !== input.manifest.protocolVersion ||
+        receipt.firmwareVersion !== input.manifest.firmwareVersion ||
+        !sameCapabilities(receipt.capabilities, input.manifest.capabilities)
+      ) {
+        throw protocolError('Upstream capability manifest receipt mismatch');
+      }
+      const currentSnapshot = buildVerifiedSnapshot(currentDevice, {
+        expectedDeviceId: input.deviceId,
+        expectedVehicleId: input.vehicleId,
+        expectedStatuses: replayed ? ['ACTIVE', 'COMPROMISED', 'REVOKED'] : ['ACTIVE'],
+      });
+      assertCapabilitiesMatchSnapshot(currentCapabilities, currentSnapshot);
+      const evidenceManifest = currentCapabilities.evidence.manifest;
+      if (
+        !replayed &&
+        (currentCapabilities.evidence.status !== 'VERIFIED' ||
+          evidenceManifest === null ||
+          evidenceManifest.manifestId !== receipt.manifestId ||
+          evidenceManifest.manifestSequence !== receipt.manifestSequence ||
+          evidenceManifest.protocolVersion !== receipt.protocolVersion ||
+          evidenceManifest.firmwareVersion !== receipt.firmwareVersion ||
+          !sameCapabilities(evidenceManifest.capabilities, receipt.capabilities) ||
+          evidenceManifest.credentialId !== receipt.credentialId ||
+          evidenceManifest.credentialFingerprint !== receipt.credentialFingerprint ||
+          evidenceManifest.verifiedAt !== receipt.verifiedAt ||
+          evidenceManifest.expiresAt !== receipt.expiresAt ||
+          receipt.credentialId !== currentSnapshot.record.credential.credentialId ||
+          receipt.credentialFingerprint !== currentSnapshot.record.credential.fingerprint)
+      ) {
+        throw protocolError('Fresh capability manifest does not match live evidence');
+      }
+      return Object.freeze({
+        replayed,
+        receipt: Object.freeze({ ...receipt }),
+        currentSnapshot,
+        currentCapabilities,
+      });
+    },
+
+    async getDeviceCapabilities(input) {
+      const response = await callDevice(
+        'GET',
+        `/internal/vehicles/${input.vehicleId}/devices/${input.deviceId}/capabilities`,
+      );
+      if (response.status === 404) return null;
+      if (response.status !== 200) throwForNon2xx(response);
+      const parsed = internalDeviceCapabilitiesResponseSchema.safeParse(response.body);
+      if (
+        !parsed.success ||
+        parsed.data.data.deviceId !== input.deviceId ||
+        parsed.data.data.vehicleId !== input.vehicleId
+      ) {
+        throw protocolError('Invalid capability evidence response from Device');
+      }
+      return parsed.data.data;
     },
   };
 }

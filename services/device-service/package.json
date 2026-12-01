@@ -13,7 +13,10 @@
     "test:integration": "tsx --test test/integration/*.integration.test.ts",
     "migrate:device-foundation:preflight": "node --env-file=.env --import tsx src/scripts/device-foundation-migration.ts --preflight",
     "migrate:device-foundation": "node --env-file=.env --import tsx src/scripts/device-foundation-migration.ts --apply",
-    "migrate:device-foundation:postflight": "node --env-file=.env --import tsx src/scripts/device-foundation-migration.ts --postflight"
+    "migrate:device-foundation:postflight": "node --env-file=.env --import tsx src/scripts/device-foundation-migration.ts --postflight",
+    "migrate:device-capabilities:preflight": "node --env-file=.env --import tsx src/scripts/device-capabilities-migration.ts --preflight",
+    "migrate:device-capabilities": "node --env-file=.env --import tsx src/scripts/device-capabilities-migration.ts --apply",
+    "migrate:device-capabilities:postflight": "node --env-file=.env --import tsx src/scripts/device-capabilities-migration.ts --postflight"
   },
   "dependencies": {
     "@pichu/contracts": "workspace:*",

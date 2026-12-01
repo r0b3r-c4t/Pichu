@@ -14,6 +14,8 @@ import {
   internalReceivedInvitationListQuerySchema,
   internalVehicleArchiveRequestSchema,
   internalVehicleCreateRequestSchema,
+  internalVehicleDeviceCapabilityChallengeRequestSchema,
+  internalVehicleDeviceCapabilityManifestConfirmRequestSchema,
   internalVehicleDeviceChallengeRequestSchema,
   internalVehicleDeviceCompromiseRequestSchema,
   internalVehicleDeviceCredentialRevokeRequestSchema,
@@ -62,10 +64,13 @@ import {
   completeVehicleDeviceCredentialRotation,
   completeVehicleDeviceLink,
   compromiseVehicleDevice,
+  confirmVehicleDeviceCapabilityManifest,
   DeviceUpstreamTimeoutError,
   DeviceUpstreamUnavailableError,
   getDirectDeviceDetail,
+  getVehicleDeviceCapabilities,
   getVehicleScopedDeviceDetail,
+  issueVehicleDeviceCapabilityChallenge,
   issueVehicleDeviceChallenge,
   issueVehicleDeviceRotationChallenge,
   listVehicleDeviceRevocations,
@@ -1561,6 +1566,150 @@ export function createApp(dependencies?: VehicleAppDependencies): FastifyInstanc
         }
       },
     );
+
+    scope.post<{ Params: { vehicleId: string; deviceId: string } }>(
+      '/vehicles/:vehicleId/devices/:deviceId/capabilities/challenge',
+      { config: { internalOperation: 'deviceCapabilityChallenge' } },
+      async (request, reply) => {
+        const params = vehicleDeviceParamsSchema.safeParse(request.params);
+        const parsed = internalVehicleDeviceCapabilityChallengeRequestSchema.safeParse(
+          request.body,
+        );
+        if (!params.success || !parsed.success) {
+          return sendValidationError(reply, request, 'Invalid capability challenge request');
+        }
+        const actor = await authenticateActor(request, reply, parsed.data.userId);
+        if (!actor) {
+          return;
+        }
+        const deviceClient = createDeviceServiceClient(
+          request,
+          actor.clientConfig,
+          actor.runtime.deviceServiceUrl,
+        );
+        try {
+          const challenge = await issueVehicleDeviceCapabilityChallenge(
+            new Types.ObjectId(params.data.vehicleId),
+            new Types.ObjectId(params.data.deviceId),
+            new Types.ObjectId(parsed.data.userId),
+            { deviceClient, audit: createRequestAuditLogger(request) },
+          );
+          return reply.code(201).send({
+            challengeId: challenge.challengeId,
+            status: 'ACTIVE',
+            message: 'Device capability attestation challenge issued',
+            data: challenge,
+            requestId: responseRequestId(request),
+          });
+        } catch (error) {
+          return handleDeviceOperationError(
+            reply,
+            request,
+            parsed.data.userId,
+            error,
+            params.data.vehicleId,
+          );
+        }
+      },
+    );
+
+    scope.post<{ Params: { vehicleId: string; deviceId: string } }>(
+      '/vehicles/:vehicleId/devices/:deviceId/capabilities',
+      { config: { internalOperation: 'deviceCapabilityManifestConfirm' } },
+      async (request, reply) => {
+        const principal = getInternalPrincipal(request);
+        const idempotencyKeyParsed = deviceIdempotencyKeySchema.safeParse(principal.idempotencyKey);
+        if (!idempotencyKeyParsed.success) {
+          return sendValidationError(reply, request, 'Missing or invalid Idempotency-Key header');
+        }
+        const params = vehicleDeviceParamsSchema.safeParse(request.params);
+        const parsed = internalVehicleDeviceCapabilityManifestConfirmRequestSchema.safeParse(
+          request.body,
+        );
+        if (!params.success || !parsed.success) {
+          return sendValidationError(reply, request, 'Invalid capability manifest request');
+        }
+        const actor = await authenticateActor(request, reply, parsed.data.userId);
+        if (!actor) {
+          return;
+        }
+        const deviceClient = createDeviceServiceClient(
+          request,
+          actor.clientConfig,
+          actor.runtime.deviceServiceUrl,
+        );
+        try {
+          const result = await confirmVehicleDeviceCapabilityManifest(
+            new Types.ObjectId(params.data.vehicleId),
+            new Types.ObjectId(params.data.deviceId),
+            new Types.ObjectId(parsed.data.userId),
+            {
+              challengeId: parsed.data.challengeId,
+              challenge: parsed.data.challenge,
+              manifest: parsed.data.manifest,
+              signature: parsed.data.signature,
+              idempotencyKey: idempotencyKeyParsed.data,
+            },
+            { deviceClient, audit: createRequestAuditLogger(request) },
+          );
+          return {
+            deviceId: result.receipt.deviceId,
+            replayed: result.replayed,
+            receipt: result.receipt,
+            currentDevice: result.currentDevice,
+            currentCapabilities: result.currentCapabilities,
+            message: 'Device capability manifest verified',
+            requestId: responseRequestId(request),
+          };
+        } catch (error) {
+          return handleDeviceOperationError(
+            reply,
+            request,
+            parsed.data.userId,
+            error,
+            params.data.vehicleId,
+          );
+        }
+      },
+    );
+
+    scope.get<{ Params: { vehicleId: string; deviceId: string } }>(
+      '/vehicles/:vehicleId/devices/:deviceId/capabilities',
+      { config: { internalOperation: 'deviceCapabilitiesGet' } },
+      async (request, reply) => {
+        const params = vehicleDeviceParamsSchema.safeParse(request.params);
+        const query = internalVehicleGetQuerySchema.safeParse(request.query);
+        if (!params.success || !query.success) {
+          return sendValidationError(reply, request, 'Invalid capability request');
+        }
+        const actor = await authenticateActor(request, reply, query.data.userId);
+        if (!actor) {
+          return;
+        }
+        const deviceClient = createDeviceServiceClient(
+          request,
+          actor.clientConfig,
+          actor.runtime.deviceServiceUrl,
+        );
+        try {
+          const data = await getVehicleDeviceCapabilities(
+            new Types.ObjectId(params.data.vehicleId),
+            new Types.ObjectId(params.data.deviceId),
+            new Types.ObjectId(query.data.userId),
+            { deviceClient, audit: createRequestAuditLogger(request) },
+          );
+          return { data, requestId: responseRequestId(request) };
+        } catch (error) {
+          return handleDeviceOperationError(
+            reply,
+            request,
+            query.data.userId,
+            error,
+            params.data.vehicleId,
+          );
+        }
+      },
+    );
   };
 
   if (dependencies) {
@@ -1702,6 +1851,21 @@ export function createApp(dependencies?: VehicleAppDependencies): FastifyInstanc
         deviceRevocationList: {
           method: 'GET',
           route: '/vehicles/:vehicleId/devices/:deviceId/revocations',
+          senders: ['api-gateway'],
+        },
+        deviceCapabilityChallenge: {
+          method: 'POST',
+          route: '/vehicles/:vehicleId/devices/:deviceId/capabilities/challenge',
+          senders: ['api-gateway'],
+        },
+        deviceCapabilityManifestConfirm: {
+          method: 'POST',
+          route: '/vehicles/:vehicleId/devices/:deviceId/capabilities',
+          senders: ['api-gateway'],
+        },
+        deviceCapabilitiesGet: {
+          method: 'GET',
+          route: '/vehicles/:vehicleId/devices/:deviceId/capabilities',
           senders: ['api-gateway'],
         },
       },

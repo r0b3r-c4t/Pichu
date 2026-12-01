@@ -1,13 +1,21 @@
 import { Types } from 'mongoose';
 import {
   assertCriticalDeviceIndexes,
+  CAPABILITY_CRITICAL_INDEXES,
+  DEVICE_CAPABILITIES_MIGRATION_ID,
+  DEVICE_CAPABILITY_MODELS,
   DEVICE_DOMAIN_MODELS,
   DEVICE_FOUNDATION_MIGRATION_ID,
   DEVICE_MIGRATION_COLLECTION,
   findCriticalDeviceIndexIssues,
+  isDeviceCapabilitiesMigrationRecorded,
   isDeviceFoundationMigrationRecorded,
+  listCollectionIndexes,
+  matchesExactly,
   type MongoDb,
 } from './bootstrap.js';
+import { DeviceCapabilityChallengeModel } from '../models/device-capability-challenge.model.js';
+import { DeviceCapabilityManifestModel } from '../models/device-capability-manifest.model.js';
 import { DeviceCredentialModel } from '../models/device-credential.model.js';
 import { DeviceRevocationModel } from '../models/device-revocation.model.js';
 import { DEVICE_STATUSES, DeviceModel } from '../models/device.model.js';
@@ -484,8 +492,11 @@ export async function inspectDeviceMigrationPreflight(db: MongoDb): Promise<Devi
   return (await analyze(db)).report;
 }
 
-export async function ensureDeclaredDeviceIndexesOnDb(db: MongoDb): Promise<void> {
-  for (const model of DEVICE_DOMAIN_MODELS) {
+export async function ensureDeclaredDeviceIndexesOnDb(
+  db: MongoDb,
+  models: ReadonlyArray<(typeof DEVICE_DOMAIN_MODELS)[number]> = DEVICE_DOMAIN_MODELS,
+): Promise<void> {
+  for (const model of models) {
     const collectionName = model.collection.name;
     try {
       await db.createCollection(collectionName);
@@ -600,6 +611,7 @@ export async function applyDeviceFoundationMigration(
 
   const postflight = await inspectDeviceMigrationPostflight(db, { requireMarker: false });
   await recordMigration(db, now);
+  await applyDeviceCapabilitiesMigration(db, { now, log });
   return { ...postflight, migrationRecorded: true };
 }
 
@@ -631,9 +643,170 @@ export async function inspectDeviceMigrationPostflight(
  */
 export async function recordDeviceMigrationIfNothingToMigrate(db: MongoDb): Promise<boolean> {
   const { report, plan } = await analyze(db);
-  if (report.migrationRecorded) return true;
-  if (!report.canMigrateSafely || plan.length > 0) return false;
+  if (!report.migrationRecorded) {
+    if (!report.canMigrateSafely || plan.length > 0) return false;
+    await assertCriticalDeviceIndexes(db);
+    await recordMigration(db, new Date());
+  }
+  const capabilities = await analyzeCapabilities(db);
+  if (capabilities.capabilitiesMigrationRecorded) return true;
+  if (!capabilities.canMigrateSafely || capabilities.missingIndexIssues.length > 0) return false;
   await assertCriticalDeviceIndexes(db);
-  await recordMigration(db, new Date());
+  await recordCapabilitiesMigration(db, new Date());
   return true;
+}
+
+/** Contains counts and index issues only; never manifests, challenges or key material. */
+export interface DeviceCapabilitiesMigrationReport {
+  foundationMigrationRecorded: boolean;
+  capabilitiesMigrationRecorded: boolean;
+  capabilityManifestCount: number;
+  capabilityChallengeCount: number;
+  /** Informational: ACTIVE devices stay UNATTESTED; capabilities are never invented. */
+  activeDevicesWithoutManifest: number;
+  missingIndexIssues: string[];
+  conflictingIndexIssues: string[];
+  canMigrateSafely: boolean;
+  blockingReasons: string[];
+}
+
+export class DeviceCapabilitiesMigrationBlockedError extends Error {
+  constructor(
+    message: string,
+    readonly report: DeviceCapabilitiesMigrationReport,
+  ) {
+    super(message);
+    this.name = 'DeviceCapabilitiesMigrationBlockedError';
+  }
+}
+
+async function analyzeCapabilities(db: MongoDb): Promise<DeviceCapabilitiesMigrationReport> {
+  const manifests = db.collection(DeviceCapabilityManifestModel.collection.name);
+  const [
+    foundationMigrationRecorded,
+    capabilitiesMigrationRecorded,
+    capabilityManifestCount,
+    capabilityChallengeCount,
+    attestedDeviceIds,
+    activeDeviceIds,
+  ] = await Promise.all([
+    isDeviceFoundationMigrationRecorded(db),
+    isDeviceCapabilitiesMigrationRecorded(db),
+    manifests.countDocuments({}),
+    db.collection(DeviceCapabilityChallengeModel.collection.name).countDocuments({}),
+    manifests.distinct('deviceId'),
+    db.collection(DeviceModel.collection.name).distinct('_id', { status: 'ACTIVE' }),
+  ]);
+  const attested = new Set(attestedDeviceIds.map(String));
+
+  const missingIndexIssues: string[] = [];
+  const conflictingIndexIssues: string[] = [];
+  for (const { collection, indexes } of CAPABILITY_CRITICAL_INDEXES) {
+    const actual = await listCollectionIndexes(db, collection);
+    for (const expected of indexes) {
+      if (!actual.some((index) => matchesExactly(index, expected))) {
+        missingIndexIssues.push(`Missing or invalid index ${collection}.${expected.name}`);
+      }
+    }
+    for (const index of actual) {
+      if (index.name === '_id_') continue;
+      if (!indexes.some((expected) => matchesExactly(index, expected))) {
+        conflictingIndexIssues.push(
+          `Unexpected or mismatched index ${collection}.${index.name ?? '<unnamed>'}`,
+        );
+      }
+    }
+  }
+
+  const blockingReasons: string[] = [];
+  if (!foundationMigrationRecorded) {
+    blockingReasons.push('Device foundation migration (TKT-014) must be recorded first');
+  }
+  if (conflictingIndexIssues.length > 0) {
+    blockingReasons.push(
+      `Found ${conflictingIndexIssues.length} conflicting capability index(es); never auto-dropped`,
+    );
+  }
+  if (
+    !capabilitiesMigrationRecorded &&
+    (capabilityManifestCount > 0 || capabilityChallengeCount > 0)
+  ) {
+    blockingReasons.push('Capability documents exist before the capability migration marker');
+  }
+  return {
+    foundationMigrationRecorded,
+    capabilitiesMigrationRecorded,
+    capabilityManifestCount,
+    capabilityChallengeCount,
+    activeDevicesWithoutManifest: activeDeviceIds.filter((id) => !attested.has(String(id))).length,
+    missingIndexIssues,
+    conflictingIndexIssues,
+    canMigrateSafely: blockingReasons.length === 0,
+    blockingReasons,
+  };
+}
+
+async function recordCapabilitiesMigration(db: MongoDb, now: Date): Promise<void> {
+  await db
+    .collection<{ _id: string }>(DEVICE_MIGRATION_COLLECTION)
+    .updateOne(
+      { _id: DEVICE_CAPABILITIES_MIGRATION_ID },
+      { $setOnInsert: { completedAt: now, version: 1 } },
+      { upsert: true },
+    );
+}
+
+/** Read-only TKT-019.1 preflight. Never mutates documents or indexes. */
+export async function inspectDeviceCapabilitiesMigrationPreflight(
+  db: MongoDb,
+): Promise<DeviceCapabilitiesMigrationReport> {
+  return analyzeCapabilities(db);
+}
+
+/**
+ * Explicit, additive and idempotent TKT-019.1 migration: requires the TKT-014 marker, creates only
+ * the capability collections and their declared indexes (TTL on challenges only, never on
+ * manifests), never drops or rewrites existing indexes or documents, never invents manifests for
+ * enrolled devices, verifies every critical index and then records its own marker.
+ */
+export async function applyDeviceCapabilitiesMigration(
+  db: MongoDb,
+  options: { now?: Date; log?: (message: string) => void } = {},
+): Promise<DeviceCapabilitiesMigrationReport> {
+  const now = options.now ?? new Date();
+  const report = await analyzeCapabilities(db);
+  if (!report.canMigrateSafely) {
+    throw new DeviceCapabilitiesMigrationBlockedError(
+      `Device capabilities migration aborted: ${report.blockingReasons.join('; ')}`,
+      report,
+    );
+  }
+  if (report.missingIndexIssues.length > 0) {
+    options.log?.(`Creating ${report.missingIndexIssues.length} capability index(es)`);
+  }
+  await ensureDeclaredDeviceIndexesOnDb(db, DEVICE_CAPABILITY_MODELS);
+  await inspectDeviceCapabilitiesMigrationPostflight(db, { requireMarker: false });
+  await recordCapabilitiesMigration(db, now);
+  return { ...(await analyzeCapabilities(db)), capabilitiesMigrationRecorded: true };
+}
+
+/** Read-only TKT-019.1 postflight; fails closed on any missing requirement. */
+export async function inspectDeviceCapabilitiesMigrationPostflight(
+  db: MongoDb,
+  options: { requireMarker?: boolean } = {},
+): Promise<DeviceCapabilitiesMigrationReport> {
+  const requireMarker = options.requireMarker ?? true;
+  const report = await analyzeCapabilities(db);
+  if (
+    !report.canMigrateSafely ||
+    report.missingIndexIssues.length > 0 ||
+    (requireMarker && !report.capabilitiesMigrationRecorded)
+  ) {
+    throw new DeviceCapabilitiesMigrationBlockedError(
+      'Device capabilities migration postflight failed',
+      report,
+    );
+  }
+  await assertCriticalDeviceIndexes(db);
+  return report;
 }

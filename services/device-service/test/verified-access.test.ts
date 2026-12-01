@@ -103,6 +103,14 @@ test('every internal Device data endpoint admits only vehicle-service and never 
     { method: 'POST', url: `/internal/devices/${deviceId}/credentials/rotate`, body: {} },
     { method: 'POST', url: `/internal/devices/${deviceId}/compromise`, body: {} },
     { method: 'GET', url: `/internal/devices/${deviceId}/revocations` },
+    { method: 'POST', url: `/internal/devices/${deviceId}/capabilities/challenge`, body: {} },
+    { method: 'POST', url: `/internal/devices/${deviceId}/capabilities`, body: {} },
+    { method: 'GET', url: `/internal/vehicles/${vehicleId}/devices/${deviceId}/capabilities` },
+    {
+      method: 'POST',
+      url: `/internal/vehicles/${vehicleId}/devices/capabilities-batch`,
+      body: { deviceIds: [deviceId] },
+    },
   ];
 
   for (const op of operations) {
@@ -273,8 +281,11 @@ test('Swagger documents exactly the routes that exist', async (context) => {
     'GET /internal/devices/{deviceId}',
     'GET /internal/devices/{deviceId}/revocations',
     'GET /internal/vehicles/{vehicleId}/devices',
+    'GET /internal/vehicles/{vehicleId}/devices/{deviceId}/capabilities',
     'PATCH /internal/devices/{deviceId}',
     'POST /internal/devices/register',
+    'POST /internal/devices/{deviceId}/capabilities',
+    'POST /internal/devices/{deviceId}/capabilities/challenge',
     'POST /internal/devices/{deviceId}/challenge',
     'POST /internal/devices/{deviceId}/compromise',
     'POST /internal/devices/{deviceId}/credentials/rotate',
@@ -282,6 +293,7 @@ test('Swagger documents exactly the routes that exist', async (context) => {
     'POST /internal/devices/{deviceId}/credentials/{credentialId}/revoke',
     'POST /internal/devices/{deviceId}/link',
     'POST /internal/devices/{deviceId}/revoke',
+    'POST /internal/vehicles/{vehicleId}/devices/capabilities-batch',
   ]);
   for (const { method, path } of documented) {
     assert.ok(method === 'GET' || method === 'POST' || method === 'PATCH');

@@ -3,6 +3,7 @@ import { loadEnv } from '../config/env.js';
 import { closeDatabase, connectDatabase } from '../database/connection.js';
 import {
   applyDeviceFoundationMigration,
+  DeviceCapabilitiesMigrationBlockedError,
   DeviceMigrationBlockedError,
   inspectDeviceMigrationPostflight,
   inspectDeviceMigrationPreflight,
@@ -45,6 +46,10 @@ try {
 } catch (error) {
   if (error instanceof DeviceMigrationBlockedError) {
     console.error(JSON.stringify({ mode, blocked: true, report: error.report }, null, 2));
+  } else if (error instanceof DeviceCapabilitiesMigrationBlockedError) {
+    console.error(
+      JSON.stringify({ mode, blocked: true, capabilitiesReport: error.report }, null, 2),
+    );
   } else {
     console.error('Device migration failed', {
       errorType: error instanceof Error ? error.name : 'UnknownError',

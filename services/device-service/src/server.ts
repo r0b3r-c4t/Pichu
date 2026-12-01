@@ -3,6 +3,7 @@ import { loadEnv, parseInternalKeyring } from './config/env.js';
 import { closeDatabase, connectDatabase } from './database/connection.js';
 import {
   assertCriticalDeviceIndexes,
+  assertDeviceCapabilitiesMigrationRecorded,
   assertDeviceDatabaseReady,
   assertDeviceFoundationMigrationRecorded,
   ensureDevelopmentDatabaseSchema,
@@ -106,7 +107,7 @@ try {
     if (!(await recordDeviceMigrationIfNothingToMigrate(db))) {
       app.log.warn(
         { phase: 'database-migration' },
-        'Legacy device data requires the explicit TKT-014 migration; readiness stays unready',
+        'Device data requires the explicit TKT-014/TKT-019.1 migrations; readiness stays unready',
       );
     }
     app.log.info({ phase: 'database-schema', status: 'ready' }, 'Startup phase completed');
@@ -114,7 +115,10 @@ try {
 
   app.log.info({ phase: 'critical-indexes', status: 'verifying' }, 'Startup phase started');
   await assertCriticalDeviceIndexes(db);
-  if (env.NODE_ENV === 'production') await assertDeviceFoundationMigrationRecorded(db);
+  if (env.NODE_ENV === 'production') {
+    await assertDeviceFoundationMigrationRecorded(db);
+    await assertDeviceCapabilitiesMigrationRecorded(db);
+  }
   await createNonceIndexes(db);
   app.log.info({ phase: 'critical-indexes', status: 'ready' }, 'Startup phase completed');
 

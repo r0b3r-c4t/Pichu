@@ -62,6 +62,30 @@ const document = {
           'Consultar historial keyset (revokedAt DESC, _id DESC) de revocaciones del dispositivo (vehicle-service HMAC)',
       },
     },
+    '/internal/devices/{deviceId}/capabilities/challenge': {
+      post: {
+        summary:
+          'Emitir desafío pichu-device-capabilities-v1 con manifestSequence asignado por el servidor (vehicle-service HMAC)',
+      },
+    },
+    '/internal/devices/{deviceId}/capabilities': {
+      post: {
+        summary:
+          'Confirmar manifiesto de capacidades firmado con Ed25519 y recibo idempotente (vehicle-service HMAC + Idempotency-Key)',
+      },
+    },
+    '/internal/vehicles/{vehicleId}/devices/{deviceId}/capabilities': {
+      get: {
+        summary:
+          'Consultar evidencia viva de capacidades acotada al vehículo (vehicle-service o automation-service HMAC, solo lectura)',
+      },
+    },
+    '/internal/vehicles/{vehicleId}/devices/capabilities-batch': {
+      post: {
+        summary:
+          'Consultar evidencia de capacidades de hasta 50 dispositivos del vehículo sin N+1 (automation-service HMAC, solo lectura)',
+      },
+    },
   },
 };
 
@@ -171,6 +195,48 @@ const requestExamples: Array<{ path: string; method: 'post' | 'patch'; example: 
       membershipId: '507f1f77bcf86cd799439013',
     },
   },
+  {
+    path: '/internal/devices/{deviceId}/capabilities/challenge',
+    method: 'post',
+    example: {
+      vehicleId: '507f1f77bcf86cd799439011',
+      userId: '507f1f77bcf86cd799439012',
+      membershipId: '507f1f77bcf86cd799439013',
+      expectedCredentialId: '507f1f77bcf86cd799439017',
+    },
+  },
+  {
+    path: '/internal/devices/{deviceId}/capabilities',
+    method: 'post',
+    example: {
+      vehicleId: '507f1f77bcf86cd799439011',
+      userId: '507f1f77bcf86cd799439012',
+      membershipId: '507f1f77bcf86cd799439013',
+      challengeId: '507f1f77bcf86cd799439031',
+      challenge: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      manifest: {
+        manifestSequence: 1,
+        protocolVersion: 1,
+        firmwareVersion: '1.0.0',
+        capabilities: [
+          {
+            capabilityKey: 'sunroof.main',
+            kind: 'SUNROOF',
+            capabilityVersion: 1,
+            supportedConfigSchemaVersions: [1],
+            supportedActions: ['CLOSE', 'OPEN', 'STOP'],
+          },
+        ],
+      },
+      signature:
+        'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    },
+  },
+  {
+    path: '/internal/vehicles/{vehicleId}/devices/capabilities-batch',
+    method: 'post',
+    example: { deviceIds: ['507f1f77bcf86cd799439015', '507f1f77bcf86cd799439016'] },
+  },
 ];
 
 const paths = document.paths as unknown as Record<string, Record<string, Record<string, unknown>>>;
@@ -178,7 +244,9 @@ const deviceTags = [
   { name: 'Health', description: 'Estado del servicio' },
   {
     name: 'Internal device operations',
-    description: 'Operaciones internas exclusivas para vehicle-service autenticado por HMAC v2',
+    description:
+      'Operaciones internas para vehicle-service autenticado por HMAC v2; automation-service ' +
+      'solo puede leer evidencia de capacidades',
   },
 ];
 (document as unknown as { tags: typeof deviceTags }).tags = deviceTags;
@@ -245,6 +313,14 @@ if (rotateChallengeOperation) {
   rotateChallengeOperation.responses = {
     ...(rotateChallengeOperation.responses as Record<string, unknown>),
     '201': { description: 'Desafío de rotación de credencial emitido' },
+  };
+}
+const capabilityChallengeOperation =
+  paths['/internal/devices/{deviceId}/capabilities/challenge']?.post;
+if (capabilityChallengeOperation) {
+  capabilityChallengeOperation.responses = {
+    ...(capabilityChallengeOperation.responses as Record<string, unknown>),
+    '201': { description: 'Desafío de atestación de capacidades emitido' },
   };
 }
 

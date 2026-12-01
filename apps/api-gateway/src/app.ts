@@ -14,6 +14,8 @@ import {
 import {
   bearerAuthorizationSchema,
   deviceBodyJsonSchema,
+  deviceCapabilityChallengeBodySchema,
+  deviceCapabilityManifestConfirmBodySchema,
   deviceChallengeBodySchema,
   deviceCompromiseBodySchema,
   deviceCredentialRevocationBodySchema,
@@ -77,6 +79,9 @@ import {
   vehicleArchiveResponseSchema,
   vehicleCreateResponseSchema,
   vehicleDetailResponseSchema,
+  vehicleDeviceCapabilitiesResponseSchema,
+  vehicleDeviceCapabilityChallengeResponseSchema,
+  vehicleDeviceCapabilityManifestConfirmResponseSchema,
   vehicleDeviceChallengeResponseSchema,
   vehicleDeviceCompromiseResponseSchema,
   vehicleDeviceCredentialRevokeResponseSchema,
@@ -2550,6 +2555,227 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
           reply,
           'GET',
           `/vehicles/${params.data.vehicleId}/devices/${params.data.deviceId}/revocations?${actorListQuery(request, query.data)}`,
+        );
+      },
+    );
+
+    const deviceCapabilityManifestExample = {
+      manifestSequence: 1,
+      protocolVersion: 1,
+      firmwareVersion: '1.0.0',
+      capabilities: [
+        {
+          capabilityKey: 'sunroof.main',
+          kind: 'SUNROOF',
+          capabilityVersion: 1,
+          supportedConfigSchemaVersions: [1],
+          supportedActions: ['CLOSE', 'OPEN', 'STOP'],
+        },
+      ],
+    };
+    const deviceCapabilityChallengeExample = {
+      protocol: 'pichu-device-capabilities-v1',
+      challengeId: '507f1f77bcf86cd799439031',
+      deviceId: deviceDetailExample.deviceId,
+      vehicleId: vehicleResponseExample.id,
+      actorUserId: vehicleResponseExample.ownerUserId,
+      actorMembershipId: '507f1f77bcf86cd799439013',
+      credentialId: deviceDetailExample.credential.credentialId,
+      credentialFingerprint: deviceDetailExample.credential.fingerprint,
+      manifestSequence: 1,
+      challenge: deviceChallengeExample.challenge,
+      expiresAt: '2026-11-26T12:12:00.000Z',
+    };
+    const deviceCapabilitiesExample = {
+      deviceId: deviceDetailExample.deviceId,
+      vehicleId: vehicleResponseExample.id,
+      deviceStatus: 'ACTIVE',
+      deviceOperational: true,
+      credential: {
+        credentialId: deviceDetailExample.credential.credentialId,
+        fingerprint: deviceDetailExample.credential.fingerprint,
+        status: 'ACTIVE',
+        usable: true,
+      },
+      evidence: {
+        assurance: 'AUTHENTICATED_DEVICE_DECLARATION',
+        status: 'VERIFIED',
+        operational: true,
+        manifest: {
+          manifestId: '507f1f77bcf86cd799439032',
+          ...deviceCapabilityManifestExample,
+          credentialId: deviceDetailExample.credential.credentialId,
+          credentialFingerprint: deviceDetailExample.credential.fingerprint,
+          verifiedAt: '2026-11-26T12:08:00.000Z',
+          expiresAt: '2026-12-26T12:08:00.000Z',
+        },
+        invalidationReason: null,
+        invalidatedAt: null,
+        evaluatedAt: '2026-11-26T12:08:00.000Z',
+      },
+    };
+
+    app.post<VehicleDeviceRoute>(
+      '/api/vehicles/:vehicleId/devices/:deviceId/capabilities/challenge',
+      {
+        schema: {
+          tags: ['Devices'],
+          summary:
+            'Issue a single-use capability attestation challenge with a server-assigned manifestSequence (OWNER only)',
+          description:
+            'Canonical OWNER of an ACTIVE vehicle exclusively. Requires an ACTIVE device with a ' +
+            'usable credential. Binds pichu-device-capabilities-v1 to device, vehicle, actor, ' +
+            'membership and credential; invalidates prior unused capability challenges. Expires ' +
+            'after 5 minutes.',
+          security: [{ bearerAuth: [] }],
+          params: jsonSchema(vehicleDeviceParamsInputSchema),
+          response: {
+            ...vehicleCommonErrors,
+            403: deviceAuthorityErrorResponse,
+            404: vehicleNotFoundErrorResponse,
+            409: deviceConflictErrorResponse,
+            201: {
+              ...jsonSchema(vehicleDeviceCapabilityChallengeResponseSchema),
+              example: {
+                challengeId: deviceCapabilityChallengeExample.challengeId,
+                status: 'ACTIVE',
+                message: 'Device capability attestation challenge issued',
+                data: deviceCapabilityChallengeExample,
+                requestId: 'request-1',
+              },
+            },
+          },
+        },
+      },
+      async (request, reply) => {
+        const params = vehicleDeviceParamsInputSchema.safeParse(request.params);
+        const body = deviceCapabilityChallengeBodySchema.safeParse(request.body);
+        if (!params.success || !body.success || !zodEmptyQuery(request.query))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid capability challenge request',
+          });
+        return proxyVehicle(
+          request,
+          reply,
+          'POST',
+          `/vehicles/${params.data.vehicleId}/devices/${params.data.deviceId}/capabilities/challenge`,
+          body.data ?? {},
+        );
+      },
+    );
+
+    app.post<VehicleDeviceRoute>(
+      '/api/vehicles/:vehicleId/devices/:deviceId/capabilities',
+      {
+        schema: {
+          tags: ['Devices'],
+          summary:
+            'Confirm a device-signed capability manifest (OWNER only, Idempotency-Key required)',
+          description:
+            'Canonical OWNER of an ACTIVE vehicle exclusively. Verifies the Ed25519 signature of ' +
+            'the current credential over the canonical pichu-device-capabilities-v1 message, ' +
+            'atomically consumes the challenge and replaces the CURRENT manifest. Evidence is an ' +
+            'authenticated device declaration valid for 30 days; it is not physical ' +
+            'certification and does not authorize any action.',
+          security: [{ bearerAuth: [] }],
+          headers: requiredIdempotencyKeyHeadersJsonSchema,
+          params: jsonSchema(vehicleDeviceParamsInputSchema),
+          body: jsonSchema(deviceCapabilityManifestConfirmBodySchema),
+          response: {
+            ...vehicleCommonErrors,
+            403: deviceAuthorityErrorResponse,
+            404: vehicleNotFoundErrorResponse,
+            409: deviceConflictErrorResponse,
+            200: {
+              ...jsonSchema(vehicleDeviceCapabilityManifestConfirmResponseSchema),
+              example: {
+                deviceId: deviceDetailExample.deviceId,
+                replayed: false,
+                receipt: {
+                  operation: 'CAPABILITY_MANIFEST_ATTESTATION',
+                  deviceId: deviceDetailExample.deviceId,
+                  vehicleId: vehicleResponseExample.id,
+                  manifestId: deviceCapabilitiesExample.evidence.manifest.manifestId,
+                  challengeId: deviceCapabilityChallengeExample.challengeId,
+                  ...deviceCapabilityManifestExample,
+                  credentialId: deviceDetailExample.credential.credentialId,
+                  credentialFingerprint: deviceDetailExample.credential.fingerprint,
+                  supersededManifestId: null,
+                  verifiedAt: '2026-11-26T12:08:00.000Z',
+                  expiresAt: '2026-12-26T12:08:00.000Z',
+                },
+                currentDevice: {
+                  ...deviceDetailExample,
+                  status: 'ACTIVE',
+                  operational: true,
+                  linkedAt: '2026-11-26T12:02:00.000Z',
+                },
+                currentCapabilities: deviceCapabilitiesExample,
+                message: 'Device capability manifest verified',
+                requestId: 'request-1',
+              },
+            },
+          },
+        },
+      },
+      async (request, reply) => {
+        const idempotencyKey = idempotencyKeyInputSchema.safeParse(
+          request.headers['idempotency-key'],
+        );
+        if (!idempotencyKey.success)
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Missing or invalid Idempotency-Key header',
+          });
+        const params = vehicleDeviceParamsInputSchema.safeParse(request.params);
+        const body = deviceCapabilityManifestConfirmBodySchema.safeParse(request.body);
+        if (!params.success || !body.success || !zodEmptyQuery(request.query))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid capability manifest request',
+          });
+        return proxyVehicle(
+          request,
+          reply,
+          'POST',
+          `/vehicles/${params.data.vehicleId}/devices/${params.data.deviceId}/capabilities`,
+          body.data,
+        );
+      },
+    );
+
+    app.get<VehicleDeviceRoute>(
+      '/api/vehicles/:vehicleId/devices/:deviceId/capabilities',
+      {
+        schema: {
+          tags: ['Devices'],
+          summary: 'Get live device capability evidence (verified email required)',
+          description:
+            'Same visibility as the vehicle-scoped device detail. Re-evaluates device status, ' +
+            'credential, invalidation and expiry on every read; only evidence.status VERIFIED ' +
+            '(operational: true) is current evidence.',
+          security: [{ bearerAuth: [] }],
+          params: jsonSchema(vehicleDeviceParamsInputSchema),
+          response: {
+            ...vehicleCommonErrors,
+            404: vehicleNotFoundErrorResponse,
+            200: {
+              ...jsonSchema(vehicleDeviceCapabilitiesResponseSchema),
+              example: { data: deviceCapabilitiesExample, requestId: 'request-1' },
+            },
+          },
+        },
+      },
+      async (request, reply) => {
+        const params = vehicleDeviceParamsInputSchema.safeParse(request.params);
+        if (!params.success || !zodEmptyQuery(request.query))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid capability request',
+          });
+        const userId = extractUserId(request.headers.authorization, env.JWT_SECRET, env);
+        return proxyVehicle(
+          request,
+          reply,
+          'GET',
+          `/vehicles/${params.data.vehicleId}/devices/${params.data.deviceId}/capabilities?userId=${userId ?? ''}`,
         );
       },
     );

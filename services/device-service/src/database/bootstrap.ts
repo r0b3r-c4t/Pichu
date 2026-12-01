@@ -1,4 +1,6 @@
 import mongoose from 'mongoose';
+import { DeviceCapabilityChallengeModel } from '../models/device-capability-challenge.model.js';
+import { DeviceCapabilityManifestModel } from '../models/device-capability-manifest.model.js';
 import { DeviceCredentialModel } from '../models/device-credential.model.js';
 import { DeviceIdempotencyRecordModel } from '../models/device-idempotency.model.js';
 import { DeviceLinkChallengeModel } from '../models/device-link-challenge.model.js';
@@ -15,10 +17,19 @@ export const DEVICE_DOMAIN_MODELS = [
   DeviceLinkChallengeModel,
   DeviceRotationChallengeModel,
   DeviceIdempotencyRecordModel,
+  DeviceCapabilityChallengeModel,
+  DeviceCapabilityManifestModel,
+] as const;
+
+/** Models introduced by the additive TKT-019.1 capability migration. */
+export const DEVICE_CAPABILITY_MODELS = [
+  DeviceCapabilityChallengeModel,
+  DeviceCapabilityManifestModel,
 ] as const;
 
 export const DEVICE_MIGRATION_COLLECTION = 'device_migrations';
 export const DEVICE_FOUNDATION_MIGRATION_ID = 'tkt-014-device-credentials';
+export const DEVICE_CAPABILITIES_MIGRATION_ID = 'tkt-019-1-device-capabilities';
 
 export class DeviceSchemaNotReadyError extends Error {
   constructor(
@@ -30,7 +41,7 @@ export class DeviceSchemaNotReadyError extends Error {
   }
 }
 
-interface RawIndexInfo {
+export interface RawIndexInfo {
   name?: string;
   key?: Record<string, unknown>;
   unique?: boolean;
@@ -40,7 +51,7 @@ interface RawIndexInfo {
   collation?: { locale?: string };
 }
 
-interface ExpectedIndex {
+export interface ExpectedIndex {
   name: string;
   key: Record<string, number>;
   unique?: boolean;
@@ -123,13 +134,44 @@ const CRITICAL_INDEXES: ReadonlyArray<{ collection: string; indexes: readonly Ex
       { name: 'device_idempotency_expires_ttl', key: { expiresAt: 1 }, expireAfterSeconds: 0 },
     ],
   },
+  {
+    collection: DeviceCapabilityChallengeModel.collection.name,
+    indexes: [
+      { name: 'capability_challenge_hash_unique', key: { challengeHash: 1 }, unique: true },
+      { name: 'capability_challenge_device_idx', key: { deviceId: 1 } },
+      { name: 'capability_challenge_expires_ttl', key: { expiresAt: 1 }, expireAfterSeconds: 0 },
+    ],
+  },
+  {
+    collection: DeviceCapabilityManifestModel.collection.name,
+    indexes: [
+      {
+        name: 'capability_manifest_current_device_unique',
+        key: { deviceId: 1 },
+        unique: true,
+        partialFilterExpression: { status: 'CURRENT' },
+      },
+      {
+        name: 'capability_manifest_device_sequence_unique',
+        key: { deviceId: 1, manifestSequence: 1 },
+        unique: true,
+      },
+      { name: 'capability_manifest_challenge_unique', key: { challengeId: 1 }, unique: true },
+    ],
+  },
 ];
+
+/** Exact expected indexes of the collections owned by the TKT-019.1 capability migration. */
+export const CAPABILITY_CRITICAL_INDEXES = CRITICAL_INDEXES.filter(({ collection }) =>
+  DEVICE_CAPABILITY_MODELS.some((model) => model.collection.name === collection),
+);
 
 /** Durable collections whose records must never be purged automatically. */
 const NO_TTL_COLLECTIONS = [
   DeviceModel.collection.name,
   DeviceCredentialModel.collection.name,
   DeviceRevocationModel.collection.name,
+  DeviceCapabilityManifestModel.collection.name,
 ];
 
 function sameOrderedKeys(actual: Record<string, unknown> | undefined, expected: object): boolean {
@@ -148,7 +190,7 @@ function sameDocumentShape(actual: unknown, expected: Record<string, unknown>): 
   );
 }
 
-function matchesExactly(index: RawIndexInfo, expected: ExpectedIndex): boolean {
+export function matchesExactly(index: RawIndexInfo, expected: ExpectedIndex): boolean {
   return (
     index.name === expected.name &&
     sameOrderedKeys(index.key, expected.key) &&
@@ -162,7 +204,10 @@ function matchesExactly(index: RawIndexInfo, expected: ExpectedIndex): boolean {
   );
 }
 
-async function listCollectionIndexes(db: MongoDb, collection: string): Promise<RawIndexInfo[]> {
+export async function listCollectionIndexes(
+  db: MongoDb,
+  collection: string,
+): Promise<RawIndexInfo[]> {
   try {
     return (await db
       .collection(collection)
@@ -204,6 +249,19 @@ export async function findCriticalDeviceIndexIssues(db: MongoDb): Promise<string
   ) {
     issues.push('Illegal unique index on devices restricts devices per vehicle');
   }
+  const allowedManifestUnique = new Set([
+    '_id_',
+    'capability_manifest_current_device_unique',
+    'capability_manifest_device_sequence_unique',
+    'capability_manifest_challenge_unique',
+  ]);
+  if (
+    (listed.get(DeviceCapabilityManifestModel.collection.name) ?? []).some(
+      (index) => index.unique === true && !allowedManifestUnique.has(index.name ?? ''),
+    )
+  ) {
+    issues.push('Illegal unique index on device_capability_manifests');
+  }
   return issues;
 }
 
@@ -222,11 +280,31 @@ export async function assertCriticalDeviceIndexes(db: MongoDb): Promise<void> {
   }
 }
 
-export async function isDeviceFoundationMigrationRecorded(db: MongoDb): Promise<boolean> {
+async function isDeviceMigrationRecorded(db: MongoDb, migrationId: string): Promise<boolean> {
   const marker = await db
     .collection<{ _id: string }>(DEVICE_MIGRATION_COLLECTION)
-    .findOne({ _id: DEVICE_FOUNDATION_MIGRATION_ID }, { maxTimeMS: 500 });
+    .findOne({ _id: migrationId }, { maxTimeMS: 500 });
   return marker !== null;
+}
+
+export async function isDeviceFoundationMigrationRecorded(db: MongoDb): Promise<boolean> {
+  return isDeviceMigrationRecorded(db, DEVICE_FOUNDATION_MIGRATION_ID);
+}
+
+export async function isDeviceCapabilitiesMigrationRecorded(db: MongoDb): Promise<boolean> {
+  return isDeviceMigrationRecorded(db, DEVICE_CAPABILITIES_MIGRATION_ID);
+}
+
+export async function assertDeviceCapabilitiesMigrationRecorded(db: MongoDb): Promise<void> {
+  let recorded: boolean;
+  try {
+    recorded = await isDeviceCapabilitiesMigrationRecorded(db);
+  } catch {
+    throw new DeviceSchemaNotReadyError('Unable to verify Device migration state');
+  }
+  if (!recorded) {
+    throw new DeviceSchemaNotReadyError('Device capabilities migration has not been applied');
+  }
 }
 
 export async function assertDeviceFoundationMigrationRecorded(db: MongoDb): Promise<void> {
@@ -243,7 +321,7 @@ export async function assertDeviceFoundationMigrationRecorded(db: MongoDb): Prom
 
 /**
  * Readiness: connected client, writable replica-set primary, exact critical indexes and the
- * recorded TKT-014 migration. Liveness must never call this.
+ * recorded TKT-014 and TKT-019.1 migrations. Liveness must never call this.
  */
 export async function assertDeviceDatabaseReady(client: typeof mongoose = mongoose): Promise<void> {
   const db = client.connection.db;
@@ -261,6 +339,7 @@ export async function assertDeviceDatabaseReady(client: typeof mongoose = mongoo
   }
   await assertCriticalDeviceIndexes(db);
   await assertDeviceFoundationMigrationRecorded(db);
+  await assertDeviceCapabilitiesMigrationRecorded(db);
 }
 
 /**
