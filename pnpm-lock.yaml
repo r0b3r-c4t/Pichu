@@ -302,9 +302,21 @@ importers:
 
   services/automation-service:
     dependencies:
+      '@fastify/swagger':
+        specifier: ^9.9.3
+        version: 9.9.3(supports-color@7.2.0)
+      '@fastify/swagger-ui':
+        specifier: ^6.1.2
+        version: 6.1.2
       fastify:
         specifier: ^5.6.2
         version: 5.12.7
+      mongoose:
+        specifier: ^9.11.4
+        version: 9.11.4
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
 
   services/device-service:
     dependencies:

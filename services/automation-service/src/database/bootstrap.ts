@@ -1,0 +1,273 @@
+import mongoose from 'mongoose';
+import { AutomationRuleModel } from '../models/automation-rule.model.js';
+import { ModuleConfigurationModel } from '../models/module-configuration.model.js';
+import { ReportedStateModel } from '../models/reported-state.model.js';
+import { VehicleModuleModel } from '../models/vehicle-module.model.js';
+
+export type MongoDb = NonNullable<typeof mongoose.connection.db>;
+
+export const AUTOMATION_DOMAIN_MODELS = [
+  VehicleModuleModel,
+  ModuleConfigurationModel,
+  AutomationRuleModel,
+  ReportedStateModel,
+] as const;
+
+export const AUTOMATION_MIGRATION_COLLECTION = 'automation_migrations';
+export const AUTOMATION_FOUNDATION_MIGRATION_ID = 'tkt-018-automation-foundation';
+
+export class AutomationSchemaNotReadyError extends Error {
+  override readonly name = 'AutomationSchemaNotReadyError';
+
+  constructor(
+    message: string,
+    readonly reasons: readonly string[] = [message],
+  ) {
+    super(message);
+  }
+}
+
+interface RawIndexInfo {
+  name?: string;
+  key?: Record<string, unknown>;
+  unique?: boolean;
+  sparse?: boolean;
+  expireAfterSeconds?: number;
+  partialFilterExpression?: Record<string, unknown>;
+  collation?: { locale?: string };
+}
+
+export interface ExpectedIndex {
+  name: string;
+  key: Record<string, number>;
+  unique?: boolean;
+  partialFilterExpression?: Record<string, unknown>;
+}
+
+export interface CollectionIndexSpec {
+  collection: string;
+  indexes: readonly ExpectedIndex[];
+}
+
+export const CRITICAL_INDEXES: readonly CollectionIndexSpec[] = [
+  {
+    collection: VehicleModuleModel.collection.name,
+    indexes: [
+      {
+        name: 'vehicle_module_current_device_capability_unique',
+        key: { deviceId: 1, capabilityKey: 1 },
+        unique: true,
+        partialFilterExpression: { status: { $in: ['DRAFT', 'ENABLED', 'DISABLED'] } },
+      },
+      { name: 'vehicle_module_vehicle_status_idx', key: { vehicleId: 1, status: 1 } },
+      {
+        name: 'vehicle_module_vehicle_created_id_idx',
+        key: { vehicleId: 1, createdAt: 1, _id: 1 },
+      },
+      { name: 'vehicle_module_device_status_idx', key: { deviceId: 1, status: 1 } },
+    ],
+  },
+  {
+    collection: ModuleConfigurationModel.collection.name,
+    indexes: [
+      {
+        name: 'module_configuration_module_version_unique',
+        key: { moduleId: 1, version: 1 },
+        unique: true,
+      },
+    ],
+  },
+  {
+    collection: AutomationRuleModel.collection.name,
+    indexes: [
+      {
+        name: 'automation_rule_successor_unique',
+        key: { supersedesRuleId: 1 },
+        unique: true,
+        partialFilterExpression: { supersedesRuleId: { $type: 'objectId' } },
+      },
+      { name: 'automation_rule_vehicle_status_idx', key: { vehicleId: 1, status: 1 } },
+      { name: 'automation_rule_module_status_idx', key: { moduleId: 1, status: 1 } },
+    ],
+  },
+  {
+    collection: ReportedStateModel.collection.name,
+    indexes: [
+      { name: 'reported_state_module_unique', key: { moduleId: 1 }, unique: true },
+      { name: 'reported_state_vehicle_idx', key: { vehicleId: 1 } },
+      { name: 'reported_state_device_idx', key: { deviceId: 1 } },
+    ],
+  },
+];
+
+/** Durable collections whose records must never be purged automatically. */
+export const NO_TTL_COLLECTIONS = [
+  ...AUTOMATION_DOMAIN_MODELS.map((model) => model.collection.name),
+  AUTOMATION_MIGRATION_COLLECTION,
+];
+
+function sameOrderedKeys(actual: Record<string, unknown> | undefined, expected: object): boolean {
+  return (
+    !!actual && JSON.stringify(Object.entries(actual)) === JSON.stringify(Object.entries(expected))
+  );
+}
+
+function sameDocumentShape(actual: unknown, expected: Record<string, unknown>): boolean {
+  if (typeof actual !== 'object' || actual === null) return false;
+  const record = actual as Record<string, unknown>;
+  const keys = Object.keys(expected);
+  return (
+    Object.keys(record).length === keys.length &&
+    keys.every((key) => JSON.stringify(record[key]) === JSON.stringify(expected[key]))
+  );
+}
+
+function matchesExactly(index: RawIndexInfo, expected: ExpectedIndex): boolean {
+  return (
+    index.name === expected.name &&
+    sameOrderedKeys(index.key, expected.key) &&
+    (index.unique === true) === (expected.unique === true) &&
+    (expected.partialFilterExpression
+      ? sameDocumentShape(index.partialFilterExpression, expected.partialFilterExpression)
+      : !index.partialFilterExpression) &&
+    !index.sparse &&
+    index.expireAfterSeconds === undefined &&
+    (!index.collation || index.collation.locale === 'simple')
+  );
+}
+
+export async function listCollectionIndexes(
+  db: MongoDb,
+  collection: string,
+): Promise<RawIndexInfo[]> {
+  try {
+    return (await db
+      .collection(collection)
+      .listIndexes({ maxTimeMS: 500 })
+      .toArray()) as RawIndexInfo[];
+  } catch (error) {
+    if (error instanceof Error && /NamespaceNotFound|ns does not exist/i.test(error.message)) {
+      return [];
+    }
+    throw error;
+  }
+}
+
+/** Read-only, exact verification of names, ordered keys, uniqueness, partial filters and options. */
+export async function findCriticalAutomationIndexIssues(db: MongoDb): Promise<string[]> {
+  const issues: string[] = [];
+  const listed = new Map<string, RawIndexInfo[]>();
+  for (const collection of NO_TTL_COLLECTIONS) {
+    listed.set(collection, await listCollectionIndexes(db, collection));
+  }
+  for (const { collection, indexes } of CRITICAL_INDEXES) {
+    const actual = listed.get(collection) ?? [];
+    for (const expected of indexes) {
+      if (!actual.some((index) => matchesExactly(index, expected))) {
+        issues.push(`Missing or invalid index ${collection}.${expected.name}`);
+      }
+    }
+    const allowedUnique = new Set([
+      '_id_',
+      ...indexes.filter((index) => index.unique).map((index) => index.name),
+    ]);
+    if (actual.some((index) => index.unique === true && !allowedUnique.has(index.name ?? ''))) {
+      issues.push(`Unexpected unique index on ${collection}`);
+    }
+  }
+  for (const collection of NO_TTL_COLLECTIONS) {
+    if ((listed.get(collection) ?? []).some((index) => index.expireAfterSeconds !== undefined)) {
+      issues.push(`Illegal TTL index on ${collection}`);
+    }
+  }
+  return issues;
+}
+
+export async function assertCriticalAutomationIndexes(db: MongoDb): Promise<void> {
+  let issues: string[];
+  try {
+    issues = await findCriticalAutomationIndexIssues(db);
+  } catch {
+    throw new AutomationSchemaNotReadyError(
+      'Unable to verify critical Automation database indexes',
+    );
+  }
+  if (issues.length > 0) {
+    throw new AutomationSchemaNotReadyError(
+      `Critical Automation database indexes are not ready: ${issues.join('; ')}`,
+      issues,
+    );
+  }
+}
+
+export async function isAutomationFoundationMigrationRecorded(db: MongoDb): Promise<boolean> {
+  const marker = await db
+    .collection<{ _id: string }>(AUTOMATION_MIGRATION_COLLECTION)
+    .findOne({ _id: AUTOMATION_FOUNDATION_MIGRATION_ID }, { maxTimeMS: 500 });
+  return marker !== null;
+}
+
+export async function assertAutomationFoundationMigrationRecorded(db: MongoDb): Promise<void> {
+  let recorded: boolean;
+  try {
+    recorded = await isAutomationFoundationMigrationRecorded(db);
+  } catch {
+    throw new AutomationSchemaNotReadyError('Unable to verify Automation migration state');
+  }
+  if (!recorded) {
+    throw new AutomationSchemaNotReadyError('Automation foundation migration has not been applied');
+  }
+}
+
+/** Transactions (snapshot, majority) require a writable replica-set primary. */
+export async function assertWritableReplicaSetPrimary(db: MongoDb): Promise<void> {
+  let hello: { setName?: unknown; isWritablePrimary?: unknown };
+  try {
+    hello = await db.admin().command({ hello: 1 }, { timeoutMS: 500 });
+  } catch {
+    throw new AutomationSchemaNotReadyError('Automation database is unreachable');
+  }
+  if (typeof hello.setName !== 'string' || hello.isWritablePrimary !== true) {
+    throw new AutomationSchemaNotReadyError(
+      'Automation database is not a writable replica-set primary',
+    );
+  }
+}
+
+/**
+ * Readiness: connected client, writable replica-set primary, exact critical indexes and the
+ * recorded TKT-018 migration. Liveness must never call this.
+ */
+export async function assertAutomationDatabaseReady(
+  client: typeof mongoose = mongoose,
+): Promise<void> {
+  const db = client.connection.db;
+  if (client.connection.readyState !== 1 || !db) {
+    throw new AutomationSchemaNotReadyError('Automation database connection is unavailable');
+  }
+  await assertWritableReplicaSetPrimary(db);
+  await assertCriticalAutomationIndexes(db);
+  await assertAutomationFoundationMigrationRecorded(db);
+}
+
+/**
+ * Creates missing collections and declared indexes outside production. Never runs destructive
+ * syncIndexes() or drops existing indexes.
+ */
+export async function ensureDevelopmentDatabaseSchema(
+  log: (message: string) => void = console.info,
+): Promise<void> {
+  for (const model of AUTOMATION_DOMAIN_MODELS) {
+    log(`Verifying collection: ${model.collection.name}`);
+    try {
+      await model.createCollection();
+    } catch (error) {
+      if (!(error instanceof Error) || !/already exists|NamespaceExists/i.test(error.message)) {
+        throw error;
+      }
+    }
+    log(`Verifying indexes: ${model.collection.name}`);
+    await model.createIndexes();
+    log(`Database schema ready: ${model.collection.name}`);
+  }
+}
