@@ -37,7 +37,10 @@ export function parseGatewayKeyring(env: GatewayEnv): Keyring {
 export function createInternalHeaders(options: {
   env: GatewayEnv;
   keyring: Keyring;
-  audience: Extract<InternalCallerName, 'vehicle-service' | 'device-service'>;
+  audience: Extract<
+    InternalCallerName,
+    'vehicle-service' | 'device-service' | 'automation-service'
+  >;
   method: string;
   target: string;
   body: Uint8Array;

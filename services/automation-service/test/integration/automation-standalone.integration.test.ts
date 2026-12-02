@@ -68,6 +68,7 @@ test('the real server fails closed on a standalone MongoDB before exposing HTTP'
       HOST: '127.0.0.1',
       PORT: String(port),
       DATABASE_URL: mongo.uri,
+      INTERNAL_AUTH_KEYRING_JSON: '[]',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

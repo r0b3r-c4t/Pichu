@@ -17,6 +17,7 @@ import {
 import { closeDatabase, connectDatabase } from '../../src/database/connection.js';
 import {
   applyAutomationMigration,
+  applyAutomationHttpMigration,
   AutomationMigrationBlockedError,
   postflightAutomationMigration,
   preflightAutomationMigration,
@@ -40,7 +41,10 @@ import {
 } from '../../src/services/automation-rule.service.js';
 import { AutomationServiceError } from '../../src/services/automation-errors.js';
 import { appendModuleConfigurationVersion } from '../../src/services/module-configuration.service.js';
-import { retireVehicleModule } from '../../src/services/vehicle-module.service.js';
+import {
+  enableVehicleModule,
+  retireVehicleModule,
+} from '../../src/services/vehicle-module.service.js';
 import {
   TEST_CAPABILITY_KEY,
   TEST_CONFIGURATION_CATALOG,
@@ -88,7 +92,14 @@ async function clearDomainData(): Promise<void> {
 
 before(async () => {
   mongo = await startAutomationMongo({ replicaSet: true });
-  assert.equal(loadEnv({ NODE_ENV: 'test', DATABASE_URL: mongo.uri }).NODE_ENV, 'test');
+  assert.equal(
+    loadEnv({
+      NODE_ENV: 'test',
+      DATABASE_URL: mongo.uri,
+      INTERNAL_AUTH_KEYRING_JSON: '[]',
+    }).NODE_ENV,
+    'test',
+  );
   await connectDatabase(mongo.uri);
   const hello = await db().admin().command({ hello: 1 });
   assert.equal(typeof hello.setName, 'string');
@@ -118,7 +129,7 @@ test('fresh database is unready until the explicit migration applies; apply is i
   const preflight = await preflightAutomationMigration(db());
   assert.equal(preflight.canMigrateSafely, true);
   assert.equal(preflight.migrationRecorded, false);
-  assert.equal(preflight.missingIndexes.length, 11);
+  assert.equal(preflight.missingIndexes.length, 13);
   assert.equal(
     (await db().listCollections({}, { nameOnly: true }).toArray()).length,
     0,
@@ -146,6 +157,9 @@ test('fresh database is unready until the explicit migration applies; apply is i
     1,
     'marker is recorded once',
   );
+  await assert.rejects(assertAutomationDatabaseReady(), /HTTP migration has not been applied/);
+  assert.equal(await applyAutomationHttpMigration(db()), true);
+  assert.equal(await applyAutomationHttpMigration(db()), false);
   await assertAutomationDatabaseReady();
 
   const app = createApp({ logger: false });
@@ -236,6 +250,7 @@ test('migration blocks on unverified pre-existing documents when no marker exist
   await assert.rejects(assertAutomationDatabaseReady(), /migration has not been applied/);
   await db().collection('automation_rules').deleteMany({});
   assert.equal((await applyAutomationMigration(db())).applied, true);
+  assert.equal(await applyAutomationHttpMigration(db()), true);
   await assertAutomationDatabaseReady();
 });
 
@@ -293,11 +308,6 @@ test('no Mongoose path verifies capability, enables a module or sets applied sta
       }).save({ validateBeforeSave: false }),
     () =>
       VehicleModuleModel.updateOne(filter, { $set: { status: 'ENABLED' }, $inc: { revision: 1 } }),
-    () =>
-      VehicleModuleModel.updateOne(filter, {
-        $set: { status: 'DISABLED' },
-        $inc: { revision: 1 },
-      }),
     () =>
       VehicleModuleModel.findOneAndUpdate(filter, {
         $set: { capabilityVerification: verified },
@@ -362,14 +372,18 @@ test('no Mongoose path verifies capability, enables a module or sets applied sta
     async () => (await VehicleModuleModel.findById(module._id).orFail()).deleteOne(),
   ];
   for (const [index, attempt] of attempts.entries()) {
-    await assert.rejects(attempt(), (error: unknown) => {
-      assert.ok(
-        error instanceof AutomationWriteProtectionError ||
-          error instanceof mongoose.Error.ValidationError,
-        `attempt ${index} failed for the wrong reason: ${String(error)}`,
-      );
-      return true;
-    });
+    await assert.rejects(
+      attempt(),
+      (error: unknown) => {
+        assert.ok(
+          error instanceof AutomationWriteProtectionError ||
+            error instanceof mongoose.Error.ValidationError,
+          `attempt ${index} failed for the wrong reason: ${String(error)}`,
+        );
+        return true;
+      },
+      `write-protection attempt ${index} unexpectedly succeeded`,
+    );
   }
   assert.deepEqual(await rawModule(module._id), before, 'the persisted module never changed');
   assert.equal(await VehicleModuleModel.countDocuments({ status: 'ENABLED' }), 0);
@@ -423,15 +437,14 @@ test('retirement is terminal, audited and archives the module open rules atomica
   assert.equal(archived.archivedAt?.getTime(), now.getTime());
 
   const frozen = await rawModule(module._id);
-  await assert.rejects(
-    retireVehicleModule({
-      moduleId: module._id,
-      expectedRevision: 2,
-      actorUserId: actor,
-      reason: 'ADMINISTRATIVE',
-    }),
-    code('MODULE_RETIRED'),
-  );
+  const repeated = await retireVehicleModule({
+    moduleId: module._id,
+    expectedRevision: 2,
+    actorUserId: actor,
+    reason: 'ADMINISTRATIVE',
+  });
+  assert.equal(repeated.module.retirementReason, 'DEVICE_REPLACED');
+  assert.deepEqual(repeated.archivedRuleIds, []);
   const pointer = await VehicleModuleModel.updateOne(
     { _id: module._id, revision: 2 },
     {
@@ -478,7 +491,7 @@ test('retirement is terminal, audited and archives the module open rules atomica
   );
 });
 
-test('production catalogs are empty: no configuration or rule can be persisted by default', async () => {
+test('production catalog permits only SUNROOF v1 empty configuration and no rules', async () => {
   const module = await createModule();
   await assert.rejects(
     appendModuleConfigurationVersion({
@@ -488,8 +501,29 @@ test('production catalogs are empty: no configuration or rule can be persisted b
       parameters: VALID_PARAMETERS,
       actorUserId: id(),
     }),
-    code('UNSUPPORTED_CONFIGURATION_SCHEMA'),
+    code('INVALID_CONFIGURATION'),
   );
+  const approved = await appendModuleConfigurationVersion({
+    moduleId: module._id,
+    expectedRevision: 0,
+    schemaVersion: 1,
+    parameters: {},
+    actorUserId: id(),
+  });
+  assert.equal(approved.outcome, 'CREATED');
+  const secondary = await createModule({
+    deviceId: module.deviceId,
+    vehicleId: module.vehicleId,
+    capabilityKey: 'sunroof.secondary',
+  });
+  const secondaryApproved = await appendModuleConfigurationVersion({
+    moduleId: secondary._id,
+    expectedRevision: 0,
+    schemaVersion: 1,
+    parameters: {},
+    actorUserId: id(),
+  });
+  assert.equal(secondaryApproved.outcome, 'CREATED');
   await assert.rejects(
     createDraftAutomationRule({
       vehicleId: module.vehicleId,
@@ -512,9 +546,10 @@ test('production catalogs are empty: no configuration or rule can be persisted b
     }),
     AutomationWriteProtectionError,
   );
-  assert.equal(await ModuleConfigurationModel.countDocuments({}), 0);
+  assert.equal(await ModuleConfigurationModel.countDocuments({}), 2);
   assert.equal(await AutomationRuleModel.countDocuments({}), 0);
-  assert.equal((await rawModule(module._id))?.revision, 0);
+  assert.equal((await rawModule(module._id))?.revision, 1);
+  assert.equal((await rawModule(secondary._id))?.revision, 1);
 });
 
 test('configuration versions append with a CAS pointer and stay immutable', async () => {
@@ -858,16 +893,20 @@ test('concurrent writers with the same revision: exactly one wins, nothing parti
       moduleId: module._id,
       expectedRevision: 1,
       schemaVersion: 1,
-      parameters: VALID_PARAMETERS,
+      parameters: { ventPositionPercent: 0, closeOnRain: false },
       actorUserId: id(),
       catalog: TEST_CONFIGURATION_CATALOG,
     }),
   ]);
-  assert.equal(raced.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+  assert.equal(
+    raced.filter((outcome) => outcome.status === 'fulfilled').length,
+    1,
+    'retirement and a mutating configuration CAS cannot both commit',
+  );
   const final = await rawModule(module._id);
   const versions = await ModuleConfigurationModel.countDocuments({ moduleId: module._id });
-  if (final?.status === 'RETIRED') assert.equal(versions, 1);
-  else assert.equal(versions, 2);
+  assert.ok(final?.status === 'RETIRED' || final?.status === 'DRAFT');
+  assert.equal(versions, final?.status === 'RETIRED' ? 1 : 2);
   assert.equal(final?.revision, 2);
 
   const ruleModule = await createModule();
@@ -884,6 +923,44 @@ test('concurrent writers with the same revision: exactly one wins, nothing parti
   ]);
   assert.equal(disables.filter((outcome) => outcome.status === 'fulfilled').length, 1);
   assert.equal((await AutomationRuleModel.findById(rule._id).lean().orFail()).revision, 1);
+});
+
+test('retirement and enablement with the same revision cannot both commit', async () => {
+  const module = await createModule();
+  await appendModuleConfigurationVersion({
+    moduleId: module._id,
+    expectedRevision: 0,
+    schemaVersion: 1,
+    parameters: {},
+    actorUserId: id(),
+  });
+  const now = new Date();
+  const outcomes = await Promise.allSettled([
+    retireVehicleModule({
+      moduleId: module._id,
+      expectedRevision: 1,
+      actorUserId: id(),
+      reason: 'ADMINISTRATIVE',
+      now,
+    }),
+    enableVehicleModule({
+      moduleId: module._id,
+      expectedRevision: 1,
+      actorUserId: id(),
+      now,
+      evidence: {
+        capabilityVersion: 1,
+        firmwareVersion: '1.0.0',
+        verifiedAt: new Date(now.getTime() - 1_000),
+        expiresAt: new Date(now.getTime() + 60_000),
+        source: 'device-service',
+      },
+    }),
+  ]);
+  assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+  const stored = await VehicleModuleModel.findById(module._id).lean().orFail();
+  assert.ok(stored.status === 'RETIRED' || stored.status === 'ENABLED');
+  assert.equal(stored.revision, 2);
 });
 
 test('a failing transaction rolls back the configuration insert and the pointer move', async () => {
@@ -1301,7 +1378,12 @@ async function runMigrationCli(args: string[]): Promise<{ code: number | null; o
     ['--import', 'tsx', 'src/scripts/automation-foundation-migration.ts', ...args],
     {
       cwd: serviceRoot,
-      env: { ...process.env, NODE_ENV: 'test', DATABASE_URL: mongo.uri },
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DATABASE_URL: mongo.uri,
+        INTERNAL_AUTH_KEYRING_JSON: '[]',
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
@@ -1354,6 +1436,7 @@ test('the real server starts on the migrated replica set and never logs credenti
       HOST: '127.0.0.1',
       PORT: String(port),
       DATABASE_URL: mongo.uri,
+      INTERNAL_AUTH_KEYRING_JSON: '[]',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -1379,7 +1462,16 @@ test('the real server starts on the migrated replica set and never logs credenti
     const docs = (await (await fetch(`http://127.0.0.1:${port}/docs/json`)).json()) as {
       paths: Record<string, unknown>;
     };
-    assert.deepEqual(Object.keys(docs.paths).sort(), ['/health', '/health/ready']);
+    assert.deepEqual(Object.keys(docs.paths).sort(), [
+      '/health',
+      '/health/ready',
+      '/vehicles/{vehicleId}/modules',
+      '/vehicles/{vehicleId}/modules/{moduleId}',
+      '/vehicles/{vehicleId}/modules/{moduleId}/configurations',
+      '/vehicles/{vehicleId}/modules/{moduleId}/configurations/{version}',
+      '/vehicles/{vehicleId}/modules/{moduleId}/disable',
+      '/vehicles/{vehicleId}/modules/{moduleId}/enable',
+    ]);
   } finally {
     child.kill();
     await exited;

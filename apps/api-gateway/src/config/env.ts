@@ -18,6 +18,7 @@ export const gatewayEnvSchema = z.strictObject({
   JWT_AUDIENCE: z.string().trim().min(1),
   VEHICLE_SERVICE_URL: httpUrlSchema.default('http://127.0.0.1:3002'),
   DEVICE_SERVICE_URL: httpUrlSchema.default('http://127.0.0.1:3003'),
+  AUTOMATION_SERVICE_URL: httpUrlSchema.default('http://127.0.0.1:3004'),
   IDENTITY_SERVICE_URL: httpUrlSchema.default('http://127.0.0.1:3001'),
   PROXY_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).default(5_000),
   TLS_CA_PATH: z.string().trim().min(1).optional(),
@@ -71,6 +72,7 @@ export function loadGatewayEnv(source: NodeJS.ProcessEnv = process.env): Gateway
       'IDENTITY_SERVICE_URL',
       'VEHICLE_SERVICE_URL',
       'DEVICE_SERVICE_URL',
+      'AUTOMATION_SERVICE_URL',
     ] as const) {
       if (!result.data[key].startsWith('https://'))
         throw new GatewayConfigError([

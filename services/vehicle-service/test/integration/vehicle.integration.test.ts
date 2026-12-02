@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHmac, generateKeyPairSync, randomUUID, sign as signDetached } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
@@ -2552,6 +2554,7 @@ test('19. TKT-011 listing cost: constant queries per page, read prefilter avoids
 });
 
 test('11. End-to-end Gateway -> Vehicle -> Identity/Device over real HTTPS, HMAC v2, JWT, email verification, and invitation lifecycle', async () => {
+  let automationReady: import('node:https').Server | undefined;
   assert.ok(mongoCluster && rootClient);
   const openssl = await resolveOpenSslBinary();
   const tlsDir = await mkdtemp(path.join(tmpdir(), 'pichu-tkt010-tls-'));
@@ -2796,6 +2799,7 @@ test('11. End-to-end Gateway -> Vehicle -> Identity/Device over real HTTPS, HMAC
     const keys = [
       makeKey('api-gateway', 'vehicle-service', 41),
       makeKey('api-gateway', 'device-service', 42),
+      makeKey('api-gateway', 'automation-service', 46),
       makeKey('vehicle-service', 'identity-service', 43),
       makeKey('vehicle-service', 'device-service', 44),
       makeKey('device-service', 'identity-service', 45),
@@ -2820,8 +2824,31 @@ test('11. End-to-end Gateway -> Vehicle -> Identity/Device over real HTTPS, HMAC
       identity: await freePort(),
       vehicle: await freePort(),
       device: await freePort(),
+      automation: await freePort(),
       gateway: await freePort(),
     };
+
+    // Readiness-only Automation stub so Gateway fail-closed checks do not require the full
+    // Automation Mongo topology in this Vehicle membership/device E2E fixture.
+    automationReady = createHttpsServer(
+      {
+        key: readFileSync(certKey),
+        cert: readFileSync(cert),
+        ca: readFileSync(caCert),
+      },
+      (req, res) => {
+        const pathName = req.url?.split('?')[0] ?? '';
+        if (pathName === '/health' || pathName === '/health/ready') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ status: pathName === '/health' ? 'ok' : 'ready' }));
+          return;
+        }
+        res.writeHead(404).end();
+      },
+    );
+    await new Promise<void>((resolve) =>
+      automationReady!.listen({ host: '127.0.0.1', port: ports.automation }, () => resolve()),
+    );
 
     const sharedEnv = {
       NODE_ENV: 'test',
@@ -2914,6 +2941,7 @@ test('11. End-to-end Gateway -> Vehicle -> Identity/Device over real HTTPS, HMAC
       IDENTITY_SERVICE_URL: `https://localhost:${ports.identity}`,
       VEHICLE_SERVICE_URL: `https://localhost:${ports.vehicle}`,
       DEVICE_SERVICE_URL: `https://localhost:${ports.device}`,
+      AUTOMATION_SERVICE_URL: `https://localhost:${ports.automation}`,
       TLS_CA_PATH: caCert,
       PROXY_TIMEOUT_MS: '5000',
       RATE_LIMIT_MAX: '500',
@@ -4901,6 +4929,13 @@ test('11. End-to-end Gateway -> Vehicle -> Identity/Device over real HTTPS, HMAC
     for (const child of children.reverse()) {
       await stopChild(child);
     }
+    await new Promise<void>((resolve) => {
+      if (!automationReady) {
+        resolve();
+        return;
+      }
+      automationReady.close(() => resolve());
+    });
     await rm(tlsDir, { recursive: true, force: true }).catch(() => undefined);
   }
 });

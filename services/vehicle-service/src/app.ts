@@ -4,6 +4,10 @@ import mongoose, { Types } from 'mongoose';
 import {
   deviceIdempotencyKeySchema,
   deviceReferenceParamsSchema,
+  internalModulePermissionBatchEvaluationRequestSchema,
+  internalModulePermissionBatchEvaluationResponseSchema,
+  internalModulePermissionEvaluationEnvelopeSchema,
+  internalModulePermissionEvaluationResponseSchema,
   internalInvitationCreateRequestSchema,
   internalInvitationRevokeRequestSchema,
   internalMemberLeaveRequestSchema,
@@ -103,6 +107,10 @@ import { getInternalPrincipal, internalAuthPlugin } from '@pichu/internal-auth-a
 import type { KeyEntry, Keyring } from '@pichu/internal-auth';
 import type { NonceStore } from '@pichu/internal-auth-adapters/types';
 import type { ServerOptions } from 'node:https';
+import {
+  automationAuthorization,
+  type AutomationAuthorizationService,
+} from './services/automation-authorization.service.js';
 
 export interface VehicleRuntimeConfig {
   readonly identityServiceUrl: string;
@@ -120,6 +128,7 @@ export interface VehicleAppDependencies {
     bodyLimit?: number;
   };
   runtimeConfig?: VehicleRuntimeConfig;
+  automationAuthorization?: AutomationAuthorizationService;
   readinessCheck?: () => Promise<void>;
   https?: ServerOptions;
 }
@@ -188,6 +197,13 @@ function sendValidationError(reply: FastifyReply, request: FastifyRequest, messa
     message,
     requestId: responseRequestId(request),
   });
+}
+
+function parseAutomationAuthorizationBody(body: unknown) {
+  const parsed = internalModulePermissionEvaluationEnvelopeSchema.safeParse(body);
+  if (!parsed.success) return null;
+  const { moduleDescriptor, ...request } = parsed.data;
+  return { request, moduleDescriptor };
 }
 
 /** Identity could not confirm the invitee; mapped to 503/504 without disclosing existence. */
@@ -299,6 +315,8 @@ export function createApp(dependencies?: VehicleAppDependencies): FastifyInstanc
   };
 
   const readinessCheck = dependencies?.readinessCheck ?? (() => assertVehicleDatabaseReady());
+  const automationAuthorizationService =
+    dependencies?.automationAuthorization ?? automationAuthorization;
 
   app.get('/health', async () => ({ status: 'ok', service: 'vehicle-service' }));
   app.get('/health/live', async () => ({ status: 'ok', service: 'vehicle-service' }));
@@ -317,6 +335,61 @@ export function createApp(dependencies?: VehicleAppDependencies): FastifyInstanc
   void app.register(docsRoutes);
 
   const registerProtectedRoutes = async (scope: FastifyInstance) => {
+    scope.post<{ Params: { vehicleId: string } }>(
+      '/vehicles/:vehicleId/automation/authorization/evaluate',
+      { config: { internalOperation: 'automationAuthorizationEvaluate' } },
+      async (request, reply) => {
+        const principal = getInternalPrincipal(request);
+        const params = vehicleParamsSchema.safeParse(request.params);
+        const parsed = parseAutomationAuthorizationBody(request.body);
+        if (principal.sender !== 'automation-service' || !params.success || !parsed) {
+          return sendValidationError(reply, request, 'Invalid automation authorization request');
+        }
+        try {
+          const response = await automationAuthorizationService.evaluate({
+            pathVehicleId: new Types.ObjectId(params.data.vehicleId),
+            request: parsed.request,
+            moduleDescriptor: parsed.moduleDescriptor,
+          });
+          return internalModulePermissionEvaluationResponseSchema.parse(response);
+        } catch (error) {
+          if (error instanceof VehicleServiceError) {
+            return sendDomainError(reply, request, error);
+          }
+          throw error;
+        }
+      },
+    );
+
+    scope.post<{ Params: { vehicleId: string } }>(
+      '/vehicles/:vehicleId/automation/authorization/evaluate-batch',
+      { config: { internalOperation: 'automationAuthorizationEvaluateBatch' } },
+      async (request, reply) => {
+        const principal = getInternalPrincipal(request);
+        const params = vehicleParamsSchema.safeParse(request.params);
+        const body = internalModulePermissionBatchEvaluationRequestSchema.safeParse(request.body);
+        if (principal.sender !== 'automation-service' || !params.success || !body.success) {
+          return sendValidationError(
+            reply,
+            request,
+            'Invalid batch automation authorization request',
+          );
+        }
+        try {
+          const response = await automationAuthorizationService.evaluateBatch({
+            pathVehicleId: new Types.ObjectId(params.data.vehicleId),
+            request: body.data,
+          });
+          return internalModulePermissionBatchEvaluationResponseSchema.parse(response);
+        } catch (error) {
+          if (error instanceof VehicleServiceError) {
+            return sendDomainError(reply, request, error);
+          }
+          throw error;
+        }
+      },
+    );
+
     scope.post(
       '/vehicles',
       { config: { internalOperation: 'vehicleCreate' } },
@@ -1720,6 +1793,16 @@ export function createApp(dependencies?: VehicleAppDependencies): FastifyInstanc
       nonces: dependencies.internalAuth.nonces,
       bodyLimit: dependencies.internalAuth.bodyLimit,
       policies: {
+        automationAuthorizationEvaluate: {
+          method: 'POST',
+          route: '/vehicles/:vehicleId/automation/authorization/evaluate',
+          senders: ['automation-service'],
+        },
+        automationAuthorizationEvaluateBatch: {
+          method: 'POST',
+          route: '/vehicles/:vehicleId/automation/authorization/evaluate-batch',
+          senders: ['automation-service'],
+        },
         vehicleCreate: { method: 'POST', route: '/vehicles', senders: ['api-gateway'] },
         vehicleList: { method: 'GET', route: '/vehicles', senders: ['api-gateway'] },
         vehicleGet: { method: 'GET', route: '/vehicles/:vehicleId', senders: ['api-gateway'] },

@@ -74,6 +74,17 @@ import {
   memberLeaveResponseSchema,
   memberListResponseSchema,
   memberMutationResponseSchema,
+  moduleConfigurationCreateRequestSchema,
+  moduleConfigurationParamsSchema,
+  moduleConfigurationSchema,
+  moduleCreateRequestSchema,
+  moduleDisableRequestSchema,
+  moduleEnableRequestSchema,
+  moduleListQuerySchema,
+  moduleListResponseSchema,
+  moduleMetadataUpdateRequestSchema,
+  moduleParamsSchema,
+  moduleRetireRequestSchema,
   receivedInvitationListResponseSchema,
   vehicleInvitationListResponseSchema,
   vehicleArchiveResponseSchema,
@@ -94,6 +105,7 @@ import {
   vehicleDeviceRevocationListResponseSchema,
   vehicleDeviceRevokeResponseSchema,
   vehicleListResponseSchema,
+  vehicleModuleSchema,
   vehicleUpdateResponseSchema,
   authenticatedUserResponseSchema,
   acceptedResponseSchema,
@@ -538,15 +550,19 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
       async (request, reply) => {
         const requestId = getRequestId(request);
         const checks = await Promise.allSettled(
-          [env.IDENTITY_SERVICE_URL, env.VEHICLE_SERVICE_URL, env.DEVICE_SERVICE_URL].map(
-            (baseUrl) =>
-              proxyRequest({
-                url: `${baseUrl}/health/ready`,
-                method: 'GET',
-                timeoutMs: env.PROXY_TIMEOUT_MS,
-                fetchImpl,
-                tls: internalTls,
-              }),
+          [
+            env.IDENTITY_SERVICE_URL,
+            env.VEHICLE_SERVICE_URL,
+            env.DEVICE_SERVICE_URL,
+            env.AUTOMATION_SERVICE_URL,
+          ].map((baseUrl) =>
+            proxyRequest({
+              url: `${baseUrl}/health/ready`,
+              method: 'GET',
+              timeoutMs: env.PROXY_TIMEOUT_MS,
+              fetchImpl,
+              tls: internalTls,
+            }),
           ),
         );
         const ready = checks.every(
@@ -592,7 +608,12 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
           : { ...(typeof body === 'object' && body !== null ? body : {}), [actorField]: userId };
       const bodyBytes = method === 'GET' ? Buffer.alloc(0) : Buffer.from(JSON.stringify(payload));
       const deadline = Date.now() + 5000;
-      const audience = serviceUrl === env.DEVICE_SERVICE_URL ? 'device-service' : 'vehicle-service';
+      const audience =
+        serviceUrl === env.DEVICE_SERVICE_URL
+          ? 'device-service'
+          : serviceUrl === env.AUTOMATION_SERVICE_URL
+            ? 'automation-service'
+            : 'vehicle-service';
       const authorization =
         typeof request.headers.authorization === 'string'
           ? request.headers.authorization
@@ -657,6 +678,14 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
         return sendProxyError(reply, requestId, error);
       }
     };
+
+    const proxyAutomation = (
+      request: FastifyRequest,
+      reply: FastifyReply,
+      method: string,
+      path: string,
+      body: unknown = {},
+    ) => proxyVehicle(request, reply, method, path, body, env.AUTOMATION_SERVICE_URL);
 
     const proxyIdentity = async (
       request: FastifyRequest,
@@ -1739,6 +1768,267 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
           `/vehicles/${params.data.vehicleId}/members/leave`,
           body.data,
         );
+      },
+    );
+
+    type VehicleModuleRoute = { Params: { vehicleId: string; moduleId: string } };
+    type VehicleModuleConfigurationRoute = {
+      Params: { vehicleId: string; moduleId: string; version: string };
+    };
+    const moduleMutationHeaders = requiredIdempotencyKeyHeadersJsonSchema;
+    const moduleResponseSchema = jsonSchema(vehicleModuleSchema);
+    const openObjectResponseSchema = { type: 'object', additionalProperties: true } as const;
+    const validModuleMutation = (request: FastifyRequest): boolean =>
+      idempotencyKeyInputSchema.safeParse(request.headers['idempotency-key']).success &&
+      zodEmptyQuery(request.query);
+
+    app.post<{ Params: { vehicleId: string } }>('/api/vehicles/:vehicleId/modules', {
+      schema: {
+        tags: ['Automation'],
+        summary: 'Create a vehicle automation module',
+        security: [{ bearerAuth: [] }],
+        headers: moduleMutationHeaders,
+        params: jsonSchema(vehicleIdParamsInputSchema),
+        body: jsonSchema(moduleCreateRequestSchema),
+        response: {
+          ...vehicleCommonErrors,
+          200: moduleResponseSchema,
+          201: moduleResponseSchema,
+        },
+      },
+      handler: async (request, reply) => {
+        const params = vehicleIdParamsInputSchema.safeParse(request.params);
+        const body = moduleCreateRequestSchema.safeParse(request.body);
+        if (!params.success || !body.success || !validModuleMutation(request))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid module creation request or Idempotency-Key',
+          });
+        return proxyAutomation(
+          request,
+          reply,
+          'POST',
+          `/vehicles/${params.data.vehicleId}/modules`,
+          body.data,
+        );
+      },
+    });
+
+    app.get<{ Params: { vehicleId: string } }>('/api/vehicles/:vehicleId/modules', {
+      schema: {
+        tags: ['Automation'],
+        summary: 'List authorized vehicle automation modules',
+        security: [{ bearerAuth: [] }],
+        params: jsonSchema(vehicleIdParamsInputSchema),
+        querystring: jsonSchema(moduleListQuerySchema),
+        response: { ...vehicleCommonErrors, 200: jsonSchema(moduleListResponseSchema) },
+      },
+      handler: async (request, reply) => {
+        const params = vehicleIdParamsInputSchema.safeParse(request.params);
+        const query = moduleListQuerySchema.safeParse(request.query);
+        if (!params.success || !query.success)
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid module list query',
+          });
+        return proxyAutomation(
+          request,
+          reply,
+          'GET',
+          `/vehicles/${params.data.vehicleId}/modules?${actorListQuery(request, query.data)}`,
+        );
+      },
+    });
+
+    app.get<VehicleModuleRoute>('/api/vehicles/:vehicleId/modules/:moduleId', {
+      schema: {
+        tags: ['Automation'],
+        summary: 'Get a vehicle automation module',
+        security: [{ bearerAuth: [] }],
+        params: jsonSchema(moduleParamsSchema),
+        response: { ...vehicleCommonErrors, 200: moduleResponseSchema },
+      },
+      handler: async (request, reply) => {
+        const params = moduleParamsSchema.safeParse(request.params);
+        if (!params.success || !zodEmptyQuery(request.query))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid module request',
+          });
+        const userId = extractUserId(request.headers.authorization, env.JWT_SECRET, env);
+        return proxyAutomation(
+          request,
+          reply,
+          'GET',
+          `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}?userId=${userId ?? ''}`,
+        );
+      },
+    });
+
+    app.patch<VehicleModuleRoute>('/api/vehicles/:vehicleId/modules/:moduleId', {
+      schema: {
+        tags: ['Automation'],
+        summary: 'Update automation module metadata',
+        security: [{ bearerAuth: [] }],
+        headers: moduleMutationHeaders,
+        params: jsonSchema(moduleParamsSchema),
+        body: jsonSchema(moduleMetadataUpdateRequestSchema),
+        response: { ...vehicleCommonErrors, 200: moduleResponseSchema },
+      },
+      handler: async (request, reply) => {
+        const params = moduleParamsSchema.safeParse(request.params);
+        const body = moduleMetadataUpdateRequestSchema.safeParse(request.body);
+        if (!params.success || !body.success || !validModuleMutation(request))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid module metadata request or Idempotency-Key',
+          });
+        return proxyAutomation(
+          request,
+          reply,
+          'PATCH',
+          `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}`,
+          body.data,
+        );
+      },
+    });
+
+    const registerModuleStatusMutation = (
+      action: 'enable' | 'disable',
+      bodySchema: typeof moduleEnableRequestSchema | typeof moduleDisableRequestSchema,
+    ) => {
+      app.post<VehicleModuleRoute>(`/api/vehicles/:vehicleId/modules/:moduleId/${action}`, {
+        schema: {
+          tags: ['Automation'],
+          summary: `${action === 'enable' ? 'Enable' : 'Disable'} an automation module`,
+          security: [{ bearerAuth: [] }],
+          headers: moduleMutationHeaders,
+          params: jsonSchema(moduleParamsSchema),
+          body: jsonSchema(bodySchema),
+          response: { ...vehicleCommonErrors, 200: moduleResponseSchema },
+        },
+        handler: async (request, reply) => {
+          const params = moduleParamsSchema.safeParse(request.params);
+          const body = bodySchema.safeParse(request.body);
+          if (!params.success || !body.success || !validModuleMutation(request))
+            return sendProxyResult(reply, getRequestId(request), 400, {
+              message: `Invalid module ${action} request or Idempotency-Key`,
+            });
+          return proxyAutomation(
+            request,
+            reply,
+            'POST',
+            `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/${action}`,
+            body.data,
+          );
+        },
+      });
+    };
+    registerModuleStatusMutation('enable', moduleEnableRequestSchema);
+    registerModuleStatusMutation('disable', moduleDisableRequestSchema);
+
+    app.delete<VehicleModuleRoute>('/api/vehicles/:vehicleId/modules/:moduleId', {
+      schema: {
+        tags: ['Automation'],
+        summary: 'Retire an automation module',
+        security: [{ bearerAuth: [] }],
+        headers: moduleMutationHeaders,
+        params: jsonSchema(moduleParamsSchema),
+        body: jsonSchema(moduleRetireRequestSchema),
+        response: { ...vehicleCommonErrors, 200: moduleResponseSchema },
+      },
+      handler: async (request, reply) => {
+        const params = moduleParamsSchema.safeParse(request.params);
+        const body = moduleRetireRequestSchema.safeParse(request.body);
+        if (!params.success || !body.success || !validModuleMutation(request))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid module retirement request or Idempotency-Key',
+          });
+        return proxyAutomation(
+          request,
+          reply,
+          'DELETE',
+          `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}`,
+          body.data,
+        );
+      },
+    });
+
+    app.post<VehicleModuleRoute>('/api/vehicles/:vehicleId/modules/:moduleId/configurations', {
+      schema: {
+        tags: ['Automation'],
+        summary: 'Create an immutable module configuration version',
+        security: [{ bearerAuth: [] }],
+        headers: moduleMutationHeaders,
+        params: jsonSchema(moduleParamsSchema),
+        body: jsonSchema(moduleConfigurationCreateRequestSchema),
+        response: {
+          ...vehicleCommonErrors,
+          200: openObjectResponseSchema,
+          201: openObjectResponseSchema,
+        },
+      },
+      handler: async (request, reply) => {
+        const params = moduleParamsSchema.safeParse(request.params);
+        const body = moduleConfigurationCreateRequestSchema.safeParse(request.body);
+        if (!params.success || !body.success || !validModuleMutation(request))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid configuration request or Idempotency-Key',
+          });
+        return proxyAutomation(
+          request,
+          reply,
+          'POST',
+          `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/configurations`,
+          body.data,
+        );
+      },
+    });
+
+    app.get<VehicleModuleRoute>('/api/vehicles/:vehicleId/modules/:moduleId/configurations', {
+      schema: {
+        tags: ['Automation'],
+        summary: 'List module configuration versions',
+        security: [{ bearerAuth: [] }],
+        params: jsonSchema(moduleParamsSchema),
+        response: { ...vehicleCommonErrors, 200: openObjectResponseSchema },
+      },
+      handler: async (request, reply) => {
+        const params = moduleParamsSchema.safeParse(request.params);
+        if (!params.success || !zodEmptyQuery(request.query))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid configuration list request',
+          });
+        const userId = extractUserId(request.headers.authorization, env.JWT_SECRET, env);
+        return proxyAutomation(
+          request,
+          reply,
+          'GET',
+          `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/configurations?userId=${userId ?? ''}`,
+        );
+      },
+    });
+
+    app.get<VehicleModuleConfigurationRoute>(
+      '/api/vehicles/:vehicleId/modules/:moduleId/configurations/:version',
+      {
+        schema: {
+          tags: ['Automation'],
+          summary: 'Get one module configuration version',
+          security: [{ bearerAuth: [] }],
+          params: jsonSchema(moduleConfigurationParamsSchema),
+          response: { ...vehicleCommonErrors, 200: jsonSchema(moduleConfigurationSchema) },
+        },
+        handler: async (request, reply) => {
+          const params = moduleConfigurationParamsSchema.safeParse(request.params);
+          if (!params.success || !zodEmptyQuery(request.query))
+            return sendProxyResult(reply, getRequestId(request), 400, {
+              message: 'Invalid configuration version request',
+            });
+          const userId = extractUserId(request.headers.authorization, env.JWT_SECRET, env);
+          return proxyAutomation(
+            request,
+            reply,
+            'GET',
+            `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/configurations/${params.data.version}?userId=${userId ?? ''}`,
+          );
+        },
       },
     );
 

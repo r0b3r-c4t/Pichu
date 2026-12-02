@@ -15,6 +15,7 @@ export type AuthenticatedMongo = {
     identity: { username: string; password: string; db: 'identity_db' };
     vehicle: { username: string; password: string; db: 'vehicle_db' };
     device: { username: string; password: string; db: 'device_db' };
+    automation: { username: string; password: string; db: 'automation_db' };
   };
   uri(service: keyof AuthenticatedMongo['users']): string;
   cleanup(): Promise<void>;
@@ -41,6 +42,11 @@ export async function startAuthenticatedMongo(): Promise<AuthenticatedMongo> {
       username: `device_${id.slice(0, 8)}`,
       password: randomBytes(24).toString('base64url'),
       db: 'device_db' as const,
+    },
+    automation: {
+      username: `automation_${id.slice(0, 8)}`,
+      password: randomBytes(24).toString('base64url'),
+      db: 'automation_db' as const,
     },
   };
   const userCreation = Object.values(users)

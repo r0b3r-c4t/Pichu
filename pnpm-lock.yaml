@@ -308,6 +308,15 @@ importers:
       '@fastify/swagger-ui':
         specifier: ^6.1.2
         version: 6.1.2
+      '@pichu/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@pichu/internal-auth':
+        specifier: workspace:*
+        version: link:../../packages/internal-auth
+      '@pichu/internal-auth-adapters':
+        specifier: workspace:*
+        version: link:../../packages/internal-auth-adapters
       fastify:
         specifier: ^5.6.2
         version: 5.12.7

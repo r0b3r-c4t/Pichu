@@ -3,6 +3,7 @@ import { AutomationRuleModel } from '../models/automation-rule.model.js';
 import { ModuleConfigurationModel } from '../models/module-configuration.model.js';
 import { ReportedStateModel } from '../models/reported-state.model.js';
 import { VehicleModuleModel } from '../models/vehicle-module.model.js';
+import { AutomationIdempotencyRecordModel } from '../models/automation-idempotency.model.js';
 
 export type MongoDb = NonNullable<typeof mongoose.connection.db>;
 
@@ -15,6 +16,7 @@ export const AUTOMATION_DOMAIN_MODELS = [
 
 export const AUTOMATION_MIGRATION_COLLECTION = 'automation_migrations';
 export const AUTOMATION_FOUNDATION_MIGRATION_ID = 'tkt-018-automation-foundation';
+export const AUTOMATION_HTTP_MIGRATION_ID = 'tkt-019.2-automation-http-idempotency';
 
 export class AutomationSchemaNotReadyError extends Error {
   override readonly name = 'AutomationSchemaNotReadyError';
@@ -42,6 +44,7 @@ export interface ExpectedIndex {
   key: Record<string, number>;
   unique?: boolean;
   partialFilterExpression?: Record<string, unknown>;
+  expireAfterSeconds?: number;
 }
 
 export interface CollectionIndexSpec {
@@ -98,6 +101,21 @@ export const CRITICAL_INDEXES: readonly CollectionIndexSpec[] = [
       { name: 'reported_state_device_idx', key: { deviceId: 1 } },
     ],
   },
+  {
+    collection: AutomationIdempotencyRecordModel.collection.name,
+    indexes: [
+      {
+        name: 'automation_idempotency_key_unique',
+        key: { environment: 1, sender: 1, actorUserId: 1, key: 1 },
+        unique: true,
+      },
+      {
+        name: 'automation_idempotency_expires_ttl',
+        key: { expiresAt: 1 },
+        expireAfterSeconds: 0,
+      },
+    ],
+  },
 ];
 
 /** Durable collections whose records must never be purged automatically. */
@@ -131,7 +149,7 @@ function matchesExactly(index: RawIndexInfo, expected: ExpectedIndex): boolean {
       ? sameDocumentShape(index.partialFilterExpression, expected.partialFilterExpression)
       : !index.partialFilterExpression) &&
     !index.sparse &&
-    index.expireAfterSeconds === undefined &&
+    index.expireAfterSeconds === expected.expireAfterSeconds &&
     (!index.collation || index.collation.locale === 'simple')
   );
 }
@@ -157,7 +175,11 @@ export async function listCollectionIndexes(
 export async function findCriticalAutomationIndexIssues(db: MongoDb): Promise<string[]> {
   const issues: string[] = [];
   const listed = new Map<string, RawIndexInfo[]>();
-  for (const collection of NO_TTL_COLLECTIONS) {
+  const collectionsToList = new Set([
+    ...NO_TTL_COLLECTIONS,
+    ...CRITICAL_INDEXES.map(({ collection }) => collection),
+  ]);
+  for (const collection of collectionsToList) {
     listed.set(collection, await listCollectionIndexes(db, collection));
   }
   for (const { collection, indexes } of CRITICAL_INDEXES) {
@@ -219,6 +241,20 @@ export async function assertAutomationFoundationMigrationRecorded(db: MongoDb): 
   }
 }
 
+export async function isAutomationHttpMigrationRecorded(db: MongoDb): Promise<boolean> {
+  return (
+    (await db
+      .collection<{ _id: string }>(AUTOMATION_MIGRATION_COLLECTION)
+      .findOne({ _id: AUTOMATION_HTTP_MIGRATION_ID }, { maxTimeMS: 500 })) !== null
+  );
+}
+
+export async function assertAutomationHttpMigrationRecorded(db: MongoDb): Promise<void> {
+  if (!(await isAutomationHttpMigrationRecorded(db))) {
+    throw new AutomationSchemaNotReadyError('Automation HTTP migration has not been applied');
+  }
+}
+
 /** Transactions (snapshot, majority) require a writable replica-set primary. */
 export async function assertWritableReplicaSetPrimary(db: MongoDb): Promise<void> {
   let hello: { setName?: unknown; isWritablePrimary?: unknown };
@@ -248,6 +284,7 @@ export async function assertAutomationDatabaseReady(
   await assertWritableReplicaSetPrimary(db);
   await assertCriticalAutomationIndexes(db);
   await assertAutomationFoundationMigrationRecorded(db);
+  await assertAutomationHttpMigrationRecorded(db);
 }
 
 /**
@@ -270,4 +307,12 @@ export async function ensureDevelopmentDatabaseSchema(
     await model.createIndexes();
     log(`Database schema ready: ${model.collection.name}`);
   }
+  try {
+    await AutomationIdempotencyRecordModel.createCollection();
+  } catch (error) {
+    if (!(error instanceof Error) || !/already exists|NamespaceExists/i.test(error.message)) {
+      throw error;
+    }
+  }
+  await AutomationIdempotencyRecordModel.createIndexes();
 }

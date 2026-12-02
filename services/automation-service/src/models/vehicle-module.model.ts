@@ -4,6 +4,7 @@ import {
   CAPABILITY_KEY_PATTERN,
   CAPABILITY_VERIFICATION_STATUSES,
   CURRENT_VEHICLE_MODULE_STATUSES,
+  DISPLAY_NAME_MAX_LENGTH,
   FIRMWARE_VERSION_PATTERN,
   MODULE_RETIREMENT_REASONS,
   VEHICLE_MODULE_KINDS,
@@ -23,8 +24,8 @@ import {
 
 /**
  * Technical capability evidence, kept apart from the immutable capability identity so that a
- * compatible firmware update refreshes the evidence instead of forcing the module to be retired.
- * TKT-018 has no verification flow: every Mongoose write path keeps it UNVERIFIED.
+ * compatible firmware update can be recorded during enablement instead of forcing the module to
+ * be retired. Evidence cannot be refreshed independently of an enable transition.
  */
 const capabilityVerificationSchema = new Schema(
   {
@@ -39,6 +40,19 @@ const capabilityVerificationSchema = new Schema(
     verifiedAt: { type: Date, default: null },
     expiresAt: { type: Date, default: null },
     source: { type: String, default: null },
+  },
+  { _id: false },
+);
+
+const vehicleModuleMetadataSchema = new Schema(
+  {
+    displayName: {
+      type: String,
+      trim: true,
+      minlength: 1,
+      maxlength: DISPLAY_NAME_MAX_LENGTH,
+      default: null,
+    },
   },
   { _id: false },
 );
@@ -58,6 +72,11 @@ const vehicleModuleSchema = new Schema(
       type: capabilityVerificationSchema,
       required: true,
       default: () => ({}),
+    },
+    metadata: {
+      type: vehicleModuleMetadataSchema,
+      required: true,
+      default: () => ({ displayName: null }),
     },
     status: { type: String, enum: VEHICLE_MODULE_STATUSES, required: true, default: 'DRAFT' },
     /** Desired configuration: pointer to an immutable ModuleConfiguration version. */
@@ -104,6 +123,7 @@ interface VehicleModuleSnapshot {
     expiresAt?: unknown;
     source?: unknown;
   } | null;
+  metadata?: { displayName?: unknown } | null;
   status?: unknown;
   desiredConfigurationVersion?: unknown;
   appliedConfiguration?: unknown;
@@ -152,6 +172,21 @@ function capabilityVerificationIssue(
   return 'Unknown capability verification status';
 }
 
+function metadataIssue(metadata: VehicleModuleSnapshot['metadata'], strict = false): string | null {
+  if (!metadata) return 'metadata is required';
+  if (strict && (Object.keys(metadata).length !== 1 || !Object.hasOwn(metadata, 'displayName'))) {
+    return 'metadata must contain exactly displayName';
+  }
+  const displayName = metadata.displayName;
+  return displayName === null ||
+    (typeof displayName === 'string' &&
+      displayName.trim() === displayName &&
+      displayName.length >= 1 &&
+      displayName.length <= DISPLAY_NAME_MAX_LENGTH)
+    ? null
+    : 'metadata.displayName must be null or a non-empty trimmed display name';
+}
+
 /** Structural invariants that must hold for any persisted module, whatever the write path. */
 export function vehicleModuleInvariantIssue(module: VehicleModuleSnapshot): string | null {
   if (!(VEHICLE_MODULE_KINDS as readonly unknown[]).includes(module.kind)) {
@@ -168,6 +203,8 @@ export function vehicleModuleInvariantIssue(module: VehicleModuleSnapshot): stri
   }
   const verificationIssue = capabilityVerificationIssue(module.capabilityVerification);
   if (verificationIssue) return verificationIssue;
+  const invalidMetadata = metadataIssue(module.metadata);
+  if (invalidMetadata) return invalidMetadata;
   if (module.status === 'ENABLED' && module.capabilityVerification?.status !== 'VERIFIED') {
     return 'ENABLED modules require verified capability evidence';
   }
@@ -234,6 +271,19 @@ vehicleModuleSchema.pre('save', function guardVehicleModuleSave() {
 
 const RETIREMENT_PATHS = ['status', 'retiredAt', 'retiredByUserId', 'retirementReason'] as const;
 const DESIRED_CONFIGURATION_PATHS = ['desiredConfigurationVersion'] as const;
+const METADATA_PATHS = ['metadata'] as const;
+const STATUS_PATHS = ['status'] as const;
+const ENABLEMENT_PATHS = ['status', 'capabilityVerification'] as const;
+const authorizedEnablementQueries = new WeakSet<object>();
+
+/**
+ * Brands the single ODM query issued by the enablement primitive. Merely reproducing the update
+ * shape with an arbitrary evidence object is not an authorized enable operation.
+ */
+export function authorizeVehicleModuleEnableQuery<T extends object>(query: T): T {
+  authorizedEnablementQueries.add(query);
+  return query;
+}
 
 /**
  * Mongoose write guard. Through the ODM a persisted module changes only through:
@@ -245,12 +295,17 @@ const DESIRED_CONFIGURATION_PATHS = ['desiredConfigurationVersion'] as const;
  *   for the module (checked inside the caller's session).
  * - Revision touch: only `$inc: { revision: 1 }` on one current module, so transactions that
  *   create dependent documents (rules) conflict with a concurrent retirement instead of racing it.
+ * - Metadata update: `$set` of exactly the complete `metadata` object plus the revision increment,
+ *   on one current module.
+ * - Disable: `$set` of exactly `status: 'DISABLED'` plus the revision increment, from ENABLED.
+ * - Enable: `$set` of exactly `status: 'ENABLED'` and complete current VERIFIED capability
+ *   evidence plus the revision increment, from DRAFT or DISABLED with an existing desired
+ *   configuration pointer. Capability evidence cannot be refreshed through any other path.
  *
- * Status changes to ENABLED or DISABLED, capability evidence, applied configuration and operational
- * intent have no write path in TKT-018. Pipelines, upserts, `overwriteImmutable`, `updateMany`,
- * replacements, `bulkWrite` (and therefore `bulkSave`), `insertMany` and deletions are rejected.
- * None of this protects against the raw MongoDB driver, `middleware: false` style bypasses, or
- * database administrators.
+ * Applied configuration and operational intent have no write path. Pipelines, upserts,
+ * `overwriteImmutable`, `updateMany`, replacements, `bulkWrite` (and therefore `bulkSave`),
+ * `insertMany` and deletions are rejected. None of this protects against the raw MongoDB driver,
+ * `middleware: false` style bypasses, or database administrators.
  */
 async function guardVehicleModuleUpdate(query: GuardedUpdateQuery): Promise<void> {
   const update = assertGuardableUpdate(query, 'vehicle module');
@@ -289,13 +344,46 @@ async function guardVehicleModuleUpdate(query: GuardedUpdateQuery): Promise<void
     return;
   }
 
+  const metadata = exactRevisionedSet(update, METADATA_PATHS);
+  if (
+    metadata &&
+    metadataIssue(metadata.metadata as VehicleModuleSnapshot['metadata'], true) === null
+  ) {
+    query.and([{ status: { $in: [...CURRENT_VEHICLE_MODULE_STATUSES] } }]);
+    return;
+  }
+
+  const disabled = exactRevisionedSet(update, STATUS_PATHS);
+  if (disabled?.status === 'DISABLED') {
+    query.and([{ status: 'ENABLED' }]);
+    return;
+  }
+
+  const enabled = exactRevisionedSet(update, ENABLEMENT_PATHS);
+  if (
+    authorizedEnablementQueries.has(query as object) &&
+    enabled?.status === 'ENABLED' &&
+    capabilityVerificationIssue(
+      enabled.capabilityVerification as VehicleModuleSnapshot['capabilityVerification'],
+    ) === null &&
+    (enabled.capabilityVerification as { status?: unknown }).status === 'VERIFIED'
+  ) {
+    query.and([
+      {
+        status: { $in: ['DRAFT', 'DISABLED'] },
+        desiredConfigurationVersion: { $type: 'number', $gte: 1 },
+      },
+    ]);
+    return;
+  }
+
   if (exactRevisionedSet(update, [])) {
     query.and([{ status: { $in: [...CURRENT_VEHICLE_MODULE_STATUSES] } }]);
     return;
   }
 
   throw new AutomationWriteProtectionError(
-    'Vehicle modules change only through CAS retirement or desired configuration updates',
+    'Vehicle modules change only through an authorized CAS update path',
   );
 }
 

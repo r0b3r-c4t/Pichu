@@ -4,8 +4,13 @@ import swaggerUi from '@fastify/swagger-ui';
 import type { OpenAPIV3 } from 'openapi-types';
 import { z } from 'zod';
 import {
+  automationModuleDescriptorSchema,
   deviceDetailSchema,
   deviceStatusSchema,
+  internalModulePermissionBatchEvaluationRequestSchema,
+  internalModulePermissionBatchEvaluationResponseSchema,
+  internalModulePermissionEvaluationRequestSchema,
+  internalModulePermissionEvaluationResponseSchema,
   internalInvitationCreateRequestSchema,
   internalInvitationRevokeRequestSchema,
   internalMemberLeaveRequestSchema,
@@ -67,6 +72,22 @@ const document = {
       get: { summary: 'Consultar vehículo con permiso efectivo de lectura' },
       patch: { summary: 'Actualizar parcialmente un vehículo (solo propietario canónico)' },
       delete: { summary: 'Archivar lógicamente un vehículo (solo propietario canónico)' },
+    },
+    '/vehicles/{vehicleId}/automation/authorization/evaluate': {
+      post: {
+        summary: 'Evaluar permiso ONLINE de Automation sobre vehículo o módulo',
+        description:
+          'Operación interna pichu-s2s-v2 exclusiva para automation-service. Vehicle evalúa ' +
+          'membresía, rol y grants sin llamar de vuelta a Automation.',
+      },
+    },
+    '/vehicles/{vehicleId}/automation/authorization/evaluate-batch': {
+      post: {
+        summary: 'Evaluar permisos ONLINE sobre un lote de módulos',
+        description:
+          'Operación interna exclusiva para automation-service. Resuelve el sujeto una vez y ' +
+          'consulta como máximo una vez los AccessGrants MODULE efectivos.',
+      },
     },
     '/vehicles/{vehicleId}/invitations': {
       post: { summary: 'Crear invitación (propietario o delegado autorizado)' },
@@ -186,18 +207,21 @@ const vehicleTags = [
   { name: 'Invitations', description: 'Invitaciones' },
   { name: 'Members', description: 'Administración de membresías' },
   { name: 'Devices', description: 'Registro, enrolamiento, consulta y revocación de dispositivos' },
+  { name: 'Automation', description: 'Autorización interna de recursos de Automation' },
 ];
 (document as unknown as { tags: typeof vehicleTags }).tags = vehicleTags;
 for (const [path, operations] of Object.entries(paths)) {
   const tag = path.startsWith('/health')
     ? 'Health'
-    : path.includes('invitations')
-      ? 'Invitations'
-      : path.includes('/members')
-        ? 'Members'
-        : path.includes('/devices')
-          ? 'Devices'
-          : 'Vehicles';
+    : path.includes('/automation/')
+      ? 'Automation'
+      : path.includes('invitations')
+        ? 'Invitations'
+        : path.includes('/members')
+          ? 'Members'
+          : path.includes('/devices')
+            ? 'Devices'
+            : 'Vehicles';
   for (const operation of Object.values(operations)) operation.tags = [tag];
 }
 for (const operations of Object.values(paths))
@@ -301,6 +325,89 @@ paths['/vehicles/{vehicleId}'].delete.requestBody = jsonRequestBody(
   internalVehicleArchiveRequestSchema,
   { userId: '507f1f77bcf86cd799439011', reason: 'Vehicle sold' },
 );
+const automationAuthorizationPath = '/vehicles/{vehicleId}/automation/authorization/evaluate';
+const automationAuthorizationBatchPath =
+  '/vehicles/{vehicleId}/automation/authorization/evaluate-batch';
+const automationAuthorizationRequestSchema =
+  internalModulePermissionEvaluationRequestSchema.safeExtend({
+    moduleDescriptor: automationModuleDescriptorSchema.optional(),
+  });
+paths[automationAuthorizationPath].post.requestBody = jsonRequestBody(
+  automationAuthorizationRequestSchema,
+  {
+    vehicleId: vehicleExample.id,
+    userId: '507f1f77bcf86cd799439011',
+    permission: 'module:configure',
+    channel: 'ONLINE',
+    resource: {
+      type: 'MODULE',
+      moduleId: '507f1f77bcf86cd799439013',
+      isActive: true,
+    },
+    moduleDescriptor: {
+      moduleId: '507f1f77bcf86cd799439013',
+      vehicleId: vehicleExample.id,
+      deviceId: '507f1f77bcf86cd799439015',
+      kind: 'SUNROOF',
+      capabilityKey: 'sunroof.main',
+      status: 'ENABLED',
+    },
+  },
+);
+paths[automationAuthorizationPath].post.responses = {
+  200: result(
+    'Point-in-time authorization decision',
+    internalModulePermissionEvaluationResponseSchema,
+    { allowed: true, membershipId: '507f1f77bcf86cd799439016' },
+  ),
+  400: vehicleValidationError,
+  401: error,
+  503: domainError(
+    'Vehicle authorization store unavailable',
+    'SERVICE_UNAVAILABLE',
+    'Vehicle database unavailable',
+  ),
+};
+paths[automationAuthorizationBatchPath].post.requestBody = jsonRequestBody(
+  internalModulePermissionBatchEvaluationRequestSchema,
+  {
+    vehicleId: vehicleExample.id,
+    userId: '507f1f77bcf86cd799439011',
+    permission: 'module:read',
+    channel: 'ONLINE',
+    modules: [
+      {
+        moduleId: '507f1f77bcf86cd799439013',
+        isActive: true,
+        moduleDescriptor: {
+          moduleId: '507f1f77bcf86cd799439013',
+          vehicleId: vehicleExample.id,
+          deviceId: '507f1f77bcf86cd799439015',
+          kind: 'SUNROOF',
+          capabilityKey: 'sunroof.main',
+          status: 'ENABLED',
+        },
+      },
+    ],
+  },
+);
+paths[automationAuthorizationBatchPath].post.responses = {
+  200: result(
+    'Ordered point-in-time authorization decisions',
+    internalModulePermissionBatchEvaluationResponseSchema,
+    {
+      results: [
+        {
+          moduleId: '507f1f77bcf86cd799439013',
+          decision: { allowed: true, membershipId: '507f1f77bcf86cd799439016' },
+        },
+      ],
+    },
+  ),
+  400: vehicleValidationError,
+  401: error,
+  503: error,
+};
 paths['/vehicles'].get.parameters = [
   {
     name: 'userId',
@@ -1495,7 +1602,12 @@ paths[capabilitiesPath].get.responses = {
   504: upstreamTimeout,
 };
 for (const [path, operations] of Object.entries(paths)) {
-  if (path.startsWith('/health')) continue;
+  if (
+    path.startsWith('/health') ||
+    path === automationAuthorizationPath ||
+    path === automationAuthorizationBatchPath
+  )
+    continue;
   for (const operation of Object.values(operations)) {
     const responses = operation.responses as Record<string, unknown>;
     responses['403'] = responses['403']

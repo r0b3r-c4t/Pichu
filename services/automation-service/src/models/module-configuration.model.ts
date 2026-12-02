@@ -8,7 +8,11 @@ import {
 } from '../domain/catalogs.js';
 import { SHA256_DIGEST_PATTERN } from '../domain/canonical-json.js';
 import { AutomationServiceError } from '../services/automation-errors.js';
-import { CAPABILITY_KEY_PATTERN, CURRENT_VEHICLE_MODULE_STATUSES } from './automation-constants.js';
+import {
+  CAPABILITY_KEY_PATTERN,
+  CURRENT_VEHICLE_MODULE_STATUSES,
+  VEHICLE_MODULE_KINDS,
+} from './automation-constants.js';
 import { VehicleModuleModel } from './vehicle-module.model.js';
 import { AutomationWriteProtectionError, isPositiveSafeInteger } from './write-guards.js';
 
@@ -91,7 +95,7 @@ moduleConfigurationSchema.pre('validate', function validateConfigurationInvarian
 
 /**
  * Creation only. Re-validates structure, hash, size, firmware-safety denylist and the closed
- * schema catalog (the empty production catalog unless the store attached a branded one), then
+ * schema catalog (the approved production catalog unless the store attached a branded one), then
  * checks inside the caller's session that the module exists, is current and matches the copied
  * vehicle and capability. Runs even with `validateBeforeSave: false`.
  */
@@ -105,20 +109,31 @@ moduleConfigurationSchema.pre('save', async function guardConfigurationSave() {
   const catalog: ConfigurationCatalog = isConfigurationCatalog(candidate)
     ? candidate
     : PRODUCTION_CONFIGURATION_CATALOG;
-  try {
-    validateModuleConfiguration(catalog, {
-      capabilityKey: this.capabilityKey,
-      schemaVersion: this.schemaVersion,
-      parameters: this.parameters,
-    });
-  } catch (error) {
-    if (error instanceof AutomationServiceError) {
-      throw new AutomationWriteProtectionError(error.message, { cause: error });
+  let approvedForAConfiguredKind = false;
+  let catalogError: AutomationServiceError | undefined;
+  for (const kind of VEHICLE_MODULE_KINDS) {
+    try {
+      validateModuleConfiguration(catalog, {
+        kind,
+        capabilityKey: this.capabilityKey,
+        schemaVersion: this.schemaVersion,
+        parameters: this.parameters,
+      });
+      approvedForAConfiguredKind = true;
+      break;
+    } catch (error) {
+      if (error instanceof AutomationServiceError) catalogError = error;
+      else throw error;
     }
-    throw error;
+  }
+  if (!approvedForAConfiguredKind) {
+    throw new AutomationWriteProtectionError(
+      catalogError?.message ?? 'No approved configuration schema for this module',
+      catalogError ? { cause: catalogError } : undefined,
+    );
   }
   const module = await VehicleModuleModel.findById(this.moduleId)
-    .select({ vehicleId: 1, capabilityKey: 1, status: 1 })
+    .select({ vehicleId: 1, kind: 1, capabilityKey: 1, status: 1 })
     .session(this.$session() ?? null)
     .lean();
   if (
@@ -130,6 +145,19 @@ moduleConfigurationSchema.pre('save', async function guardConfigurationSave() {
     throw new AutomationWriteProtectionError(
       'Configuration must reference a current module with the same vehicle and capability',
     );
+  }
+  try {
+    validateModuleConfiguration(catalog, {
+      kind: module.kind,
+      capabilityKey: this.capabilityKey,
+      schemaVersion: this.schemaVersion,
+      parameters: this.parameters,
+    });
+  } catch (error) {
+    if (error instanceof AutomationServiceError) {
+      throw new AutomationWriteProtectionError(error.message, { cause: error });
+    }
+    throw error;
   }
 });
 

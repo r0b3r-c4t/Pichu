@@ -15,12 +15,13 @@ function environment() {
     IDENTITY_SERVICE_URL: 'http://identity.test',
     VEHICLE_SERVICE_URL: 'http://vehicle.test',
     DEVICE_SERVICE_URL: 'http://device.test',
+    AUTOMATION_SERVICE_URL: 'http://automation.test',
     PROXY_TIMEOUT_MS: 100,
   };
 }
 
-test('readiness requires Identity, Vehicle and Device independently', async (context) => {
-  for (const failedService of ['identity', 'vehicle', 'device']) {
+test('readiness requires Identity, Vehicle, Device and Automation independently', async (context) => {
+  for (const failedService of ['identity', 'vehicle', 'device', 'automation']) {
     const checkedServices = new Set<string>();
     const app = createApp({
       env: environment(),
@@ -39,7 +40,7 @@ test('readiness requires Identity, Vehicle and Device independently', async (con
     assert.equal(response.statusCode, 503, `${failedService} should block readiness`);
     assert.equal(response.json().error, 'SERVICE_UNAVAILABLE');
     assert.equal(response.json().message, 'Service unavailable');
-    assert.deepEqual([...checkedServices].sort(), ['device', 'identity', 'vehicle']);
+    assert.deepEqual([...checkedServices].sort(), ['automation', 'device', 'identity', 'vehicle']);
   }
 });
 

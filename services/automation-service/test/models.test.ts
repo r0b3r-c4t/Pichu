@@ -57,6 +57,7 @@ test('vehicle modules default to DRAFT, UNVERIFIED, unconfigured and without int
   await module.validate();
   assert.equal(module.status, 'DRAFT');
   assert.equal(module.capabilityVerification.status, 'UNVERIFIED');
+  assert.equal(module.metadata.displayName, null);
   assert.equal(module.desiredConfigurationVersion, null);
   assert.equal(module.appliedConfiguration, null);
   assert.equal(module.desiredOperationalState, null);
@@ -80,6 +81,20 @@ test('vehicle module invariants reject invented capability, state and audit', as
   await invalid(newModule({ desiredConfigurationVersion: 0 }), /desiredConfigurationVersion/);
   await invalid(newModule({ status: 'RETIRED' }), /Retirement audit/);
   await invalid(newModule({ retiredAt: new Date() }), /Retirement audit/);
+  await invalid(newModule({ metadata: { displayName: '' } }), /displayName/);
+  await invalid(newModule({ metadata: { displayName: 'x'.repeat(81) } }), /displayName/);
+  await newModule({
+    status: 'ENABLED',
+    desiredConfigurationVersion: 1,
+    capabilityVerification: {
+      status: 'VERIFIED',
+      capabilityVersion: 1,
+      firmwareVersion: '1.0.0',
+      verifiedAt: new Date('2026-11-30T10:00:00.000Z'),
+      expiresAt: new Date('2026-12-01T10:00:00.000Z'),
+      source: 'device-service',
+    },
+  }).validate();
 });
 
 test('vehicle module save guard holds even when validation is skipped', async () => {
@@ -108,6 +123,14 @@ test('vehicle module save guard holds even when validation is skipped', async ()
 
 test('vehicle module query guards reject bypass shapes before reaching the database', async () => {
   const filter = { _id: id(), revision: 0 };
+  const completeEvidence = {
+    status: 'VERIFIED',
+    capabilityVersion: 1,
+    firmwareVersion: '1.0.0',
+    verifiedAt: new Date('2026-12-01T10:00:00.000Z'),
+    expiresAt: new Date('2026-12-01T11:00:00.000Z'),
+    source: 'device-service',
+  };
   const attempts: Array<() => Promise<unknown>> = [
     () => VehicleModuleModel.updateOne({ _id: id() }, { $set: { status: 'RETIRED' } }),
     () =>
@@ -115,6 +138,11 @@ test('vehicle module query guards reject bypass shapes before reaching the datab
     () =>
       VehicleModuleModel.updateOne(filter, {
         $set: { 'capabilityVerification.status': 'VERIFIED' },
+        $inc: { revision: 1 },
+      }),
+    () =>
+      VehicleModuleModel.findOneAndUpdate(filter, {
+        $set: { status: 'ENABLED', capabilityVerification: completeEvidence },
         $inc: { revision: 1 },
       }),
     () =>
@@ -137,6 +165,14 @@ test('vehicle module query guards reject bypass shapes before reaching the datab
     () => VehicleModuleModel.deleteMany({}),
     () => VehicleModuleModel.findOneAndDelete(filter),
     () => VehicleModuleModel.insertMany([{}]),
+    () =>
+      VehicleModuleModel.bulkWrite([
+        { updateOne: { filter, update: { $set: { status: 'ENABLED' } } } },
+      ]),
+    () =>
+      VehicleModuleModel.bulkSave([
+        newModule({ status: 'ENABLED', capabilityVerification: completeEvidence }),
+      ]),
   ];
   for (const attempt of attempts) {
     await assert.rejects(attempt(), AutomationWriteProtectionError);
@@ -170,15 +206,15 @@ test('module configurations enforce versions and the canonical versioned hash', 
   );
 });
 
-test('module configuration saves fall back to the empty production catalog', async () => {
-  await assert.rejects(newConfiguration().save(), /No approved configuration schema/);
+test('module configuration saves fall back to the strict production catalog', async () => {
+  await assert.rejects(newConfiguration().save(), /do not match the approved schema/);
   await assert.rejects(
     newConfiguration().save({ validateBeforeSave: false }),
     AutomationWriteProtectionError,
   );
   const forged = newConfiguration();
   forged.$locals.configurationCatalog = { size: 1, find: () => ({}) };
-  await assert.rejects(forged.save(), /No approved configuration schema/);
+  await assert.rejects(forged.save(), /do not match the approved schema/);
 });
 
 test('default catalogs ignore NODE_ENV and also guard insertOne', async () => {
@@ -189,7 +225,7 @@ test('default catalogs ignore NODE_ENV and also guard insertOne', async () => {
       else process.env.NODE_ENV = environment;
       await assert.rejects(
         ModuleConfigurationModel.insertOne(newConfiguration().toObject()),
-        /No approved configuration schema/,
+        /do not match the approved schema/,
       );
       await assert.rejects(
         AutomationRuleModel.insertOne(newRule().toObject()),
@@ -214,6 +250,7 @@ test('module configuration history rejects every Mongoose mutation path', async 
     () => ModuleConfigurationModel.findOneAndDelete({}),
     () => ModuleConfigurationModel.insertMany([{}]),
     () => ModuleConfigurationModel.bulkWrite([{ deleteMany: { filter: {} } }]),
+    () => ModuleConfigurationModel.bulkSave([newConfiguration({ version: 2 })]),
   ];
   for (const attempt of attempts) {
     await assert.rejects(attempt(), AutomationWriteProtectionError);

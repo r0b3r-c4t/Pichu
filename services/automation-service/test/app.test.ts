@@ -67,14 +67,14 @@ test('readiness reflects the injected check and never leaks its error', async ()
   }
 });
 
-test('Swagger documents only liveness and readiness; no functional routes exist', async () => {
+test('Swagger documents module surface while routes require internal-auth wiring', async () => {
   const app = createApp({ logger: false, readinessCheck: async () => undefined });
   try {
     const docs = await app.inject({ method: 'GET', url: '/docs/json' });
     assert.equal(docs.statusCode, 200);
     const document = docs.json<{ paths: Record<string, unknown>; info: { title: string } }>();
     assert.equal(document.info.title, 'PICHU Automation Service');
-    assert.deepEqual(Object.keys(document.paths).sort(), ['/health', '/health/ready']);
+    assert.ok(Object.keys(document.paths).includes('/vehicles/{vehicleId}/modules'));
     const ui = await app.inject({ method: 'GET', url: '/docs/' });
     assert.equal(ui.statusCode, 200);
 
