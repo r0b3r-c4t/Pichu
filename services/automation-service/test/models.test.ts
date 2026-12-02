@@ -261,6 +261,9 @@ function newRule(overrides: Record<string, unknown> = {}) {
   const definition = { kind: 'NOTIFY_ON_STATE', schemaVersion: 1, spec: { state: 'OPEN' } };
   return new AutomationRuleModel({
     vehicleId: id(),
+    moduleId: id(),
+    ruleFamilyId: id(),
+    definitionVersion: 1,
     definition,
     definitionHash: automationRuleHash(definition.kind, definition.schemaVersion, definition.spec),
     createdByUserId: id(),
@@ -270,6 +273,9 @@ function newRule(overrides: Record<string, unknown> = {}) {
 
 test('automation rules enforce definitions, hashes, statuses and archive audit', async () => {
   await newRule().validate();
+  await invalid(newRule({ moduleId: null }), /moduleId|required/i);
+  await invalid(newRule({ ruleFamilyId: null }), /ruleFamilyId/i);
+  await invalid(newRule({ definitionVersion: 0 }), /definitionVersion/i);
   await invalid(newRule({ definitionHash: `sha256:${'1'.repeat(64)}` }), /does not match/);
   await invalid(newRule({ definition: { kind: 'bad kind', schemaVersion: 1, spec: {} } }), /kind/);
   await invalid(newRule({ status: 'ACTIVE' }), /status/);

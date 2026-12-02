@@ -31,6 +31,7 @@ export interface RuleDefinitionEntry {
   readonly kind: string;
   readonly schemaVersion: number;
   readonly spec: z.ZodType;
+  readonly executionSupported: boolean;
 }
 
 export interface ConfigurationCatalog {
@@ -106,8 +107,11 @@ export function createConfigurationCatalog(
   return buildConfigurationCatalog(entries, false);
 }
 
-export function createRuleCatalog(entries: readonly RuleDefinitionEntry[]): RuleCatalog {
-  assertCatalogAllowedInEnvironment('rule', entries.length, false);
+export function createRuleCatalog(
+  entries: readonly RuleDefinitionEntry[],
+  productionApproved = false,
+): RuleCatalog {
+  assertCatalogAllowedInEnvironment('rule', entries.length, productionApproved);
   const byKey = new Map<string, RuleDefinitionEntry>();
   for (const entry of entries) {
     if (!RULE_KIND_PATTERN.test(entry.kind)) throw new TypeError('Catalog rule kind is invalid');
@@ -142,7 +146,30 @@ export const PRODUCTION_CONFIGURATION_CATALOG = buildConfigurationCatalog(
   ],
   true,
 );
-export const PRODUCTION_RULE_CATALOG = createRuleCatalog([]);
+const IANA_TIME_ZONES = new Set(Intl.supportedValuesOf('timeZone'));
+
+export const PRODUCTION_RULE_CATALOG = createRuleCatalog(
+  [
+    {
+      kind: 'SUNROOF_SCHEDULED_ACTION',
+      schemaVersion: 1,
+      executionSupported: false,
+      spec: z.strictObject({
+        trigger: z.strictObject({
+          kind: z.literal('DAILY_TIME'),
+          localTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+          // Exact membership intentionally rejects aliases instead of silently canonicalizing them.
+          timeZone: z.string().refine((value) => IANA_TIME_ZONES.has(value)),
+        }),
+        action: z.strictObject({
+          kind: z.literal('MODULE_ACTION'),
+          action: z.literal('CLOSE'),
+        }),
+      }),
+    },
+  ],
+  true,
+);
 
 /**
  * Defense in depth only: closed catalog schemas are the primary control. Firmware-owned physical

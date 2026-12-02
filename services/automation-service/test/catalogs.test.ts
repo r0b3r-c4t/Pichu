@@ -64,9 +64,9 @@ test('hashes are versioned, domain-separated and order-independent', () => {
   assert.notEqual(first, automationRuleHash('sunroof.main', 1, { a: 1, b: 2 }));
 });
 
-test('production catalogs approve SUNROOF v1 configuration and no rules', () => {
+test('production catalogs approve SUNROOF configuration and scheduled close rules', () => {
   assert.equal(PRODUCTION_CONFIGURATION_CATALOG.size, 1);
-  assert.equal(PRODUCTION_RULE_CATALOG.size, 0);
+  assert.equal(PRODUCTION_RULE_CATALOG.size, 1);
   assert.ok(Object.isFrozen(PRODUCTION_CONFIGURATION_CATALOG));
   assert.match(
     validateModuleConfiguration(PRODUCTION_CONFIGURATION_CATALOG, {
@@ -99,6 +99,43 @@ test('production catalogs approve SUNROOF v1 configuration and no rules', () => 
     () => validateRuleDefinition(PRODUCTION_RULE_CATALOG, VALID_RULE_DEFINITION),
     code('UNSUPPORTED_RULE_DEFINITION'),
   );
+  const scheduled = {
+    kind: 'SUNROOF_SCHEDULED_ACTION',
+    schemaVersion: 1,
+    spec: {
+      trigger: { kind: 'DAILY_TIME', localTime: '23:59', timeZone: 'America/Mexico_City' },
+      action: { kind: 'MODULE_ACTION', action: 'CLOSE' },
+    },
+  };
+  assert.match(
+    validateRuleDefinition(PRODUCTION_RULE_CATALOG, scheduled).definitionHash,
+    /^sha256:/,
+  );
+  for (const localTime of ['24:00', '9:00', '12:60']) {
+    assert.throws(
+      () =>
+        validateRuleDefinition(PRODUCTION_RULE_CATALOG, {
+          ...scheduled,
+          spec: { ...scheduled.spec, trigger: { ...scheduled.spec.trigger, localTime } },
+        }),
+      code('INVALID_RULE_DEFINITION'),
+    );
+  }
+  assert.throws(
+    () =>
+      validateRuleDefinition(PRODUCTION_RULE_CATALOG, {
+        ...scheduled,
+        spec: {
+          ...scheduled.spec,
+          trigger: { ...scheduled.spec.trigger, timeZone: 'US/Central' },
+        },
+      }),
+    code('INVALID_RULE_DEFINITION'),
+  );
+  assert.equal(
+    PRODUCTION_RULE_CATALOG.find('SUNROOF_SCHEDULED_ACTION', 1)?.executionSupported,
+    false,
+  );
 });
 
 test('non-empty catalogs cannot be created in production and only branded catalogs count', () => {
@@ -113,7 +150,15 @@ test('non-empty catalogs cannot be created in production and only branded catalo
       /not approved for production/,
     );
     assert.throws(
-      () => createRuleCatalog([{ kind: 'X', schemaVersion: 1, spec: z.strictObject({}) }]),
+      () =>
+        createRuleCatalog([
+          {
+            kind: 'X',
+            schemaVersion: 1,
+            executionSupported: false,
+            spec: z.strictObject({}),
+          },
+        ]),
       /not approved for production/,
     );
     assert.equal(createConfigurationCatalog([]).size, 0);
@@ -161,7 +206,7 @@ test('production catalogs stay fixed whatever NODE_ENV says at runtime', () => {
       if (environment === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = environment;
       assert.equal(PRODUCTION_CONFIGURATION_CATALOG.size, 1);
-      assert.equal(PRODUCTION_RULE_CATALOG.size, 0);
+      assert.equal(PRODUCTION_RULE_CATALOG.size, 1);
       assert.doesNotThrow(() =>
         validateModuleConfiguration(PRODUCTION_CONFIGURATION_CATALOG, {
           kind: 'SUNROOF',
@@ -196,7 +241,7 @@ test('source code keeps the approved production catalog isolated from fixtures',
       if (!source.slice(0, match.index).endsWith('function ')) constructions.push(match[0]);
     }
   }
-  assert.deepEqual(constructions.sort(), ['createRuleCatalog([])']);
+  assert.equal(constructions.length, 1);
   const tsconfig = JSON.parse(
     await readFile(fileURLToPath(new URL('../tsconfig.json', import.meta.url)), 'utf8'),
   ) as { include?: string[] };
@@ -241,7 +286,11 @@ test('catalog construction rejects invalid or duplicate entries', () => {
       ]),
     /exactly one/,
   );
-  assert.throws(() => createRuleCatalog([{ kind: 'lower', schemaVersion: 1, spec: parameters }]));
+  assert.throws(() =>
+    createRuleCatalog([
+      { kind: 'lower', schemaVersion: 1, executionSupported: false, spec: parameters },
+    ]),
+  );
 });
 
 test('configuration validation enforces schema, size, canonical form and safety denylist', () => {
@@ -314,7 +363,12 @@ test('rule validation is discriminated by kind and version and rejects transform
     code('INVALID_RULE_DEFINITION'),
   );
   const stripping = createRuleCatalog([
-    { kind: 'STRIP', schemaVersion: 1, spec: z.object({ a: z.number() }) },
+    {
+      kind: 'STRIP',
+      schemaVersion: 1,
+      executionSupported: false,
+      spec: z.object({ a: z.number() }),
+    },
   ]);
   assert.throws(
     () =>

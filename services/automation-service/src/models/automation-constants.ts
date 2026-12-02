@@ -20,8 +20,9 @@ export const MODULE_RETIREMENT_REASONS = [
 ] as const;
 export type ModuleRetirementReason = (typeof MODULE_RETIREMENT_REASONS)[number];
 
-export const AUTOMATION_RULE_STATUSES = ['DRAFT', 'DISABLED', 'ARCHIVED'] as const;
+export const AUTOMATION_RULE_STATUSES = ['DRAFT', 'ENABLED', 'DISABLED', 'ARCHIVED'] as const;
 export type AutomationRuleStatus = (typeof AUTOMATION_RULE_STATUSES)[number];
+export const CURRENT_AUTOMATION_RULE_STATUSES = ['DRAFT', 'ENABLED', 'DISABLED'] as const;
 export const RULE_ARCHIVE_REASONS = ['SUPERSEDED', 'MODULE_RETIRED', 'ADMINISTRATIVE'] as const;
 export type RuleArchiveReason = (typeof RULE_ARCHIVE_REASONS)[number];
 

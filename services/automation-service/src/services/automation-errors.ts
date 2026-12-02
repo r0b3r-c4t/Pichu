@@ -24,8 +24,11 @@ export type AutomationErrorCode =
   | 'RULE_NOT_FOUND'
   | 'RULE_ARCHIVED'
   | 'RULE_ALREADY_SUPERSEDED'
+  | 'DUPLICATE_RULE_DEFINITION'
   | 'UNSUPPORTED_RULE_DEFINITION'
-  | 'INVALID_RULE_DEFINITION';
+  | 'INVALID_RULE_DEFINITION'
+  | 'EXECUTION_UNAVAILABLE'
+  | 'LIMIT_EXCEEDED';
 
 export class AutomationServiceError extends Error {
   override readonly name = 'AutomationServiceError';
@@ -58,7 +61,9 @@ export function databaseUnavailableError(cause?: unknown): AutomationServiceErro
   );
 }
 
-export function isDuplicateKeyError(error: unknown): error is { code: 11000; message?: string } {
+export function isDuplicateKeyError(
+  error: unknown,
+): error is { code: 11000; message?: string; keyPattern?: Record<string, unknown> } {
   return (
     typeof error === 'object' &&
     error !== null &&

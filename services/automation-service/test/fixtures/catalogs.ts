@@ -24,7 +24,12 @@ export const TEST_RULE_CATALOG = createRuleCatalog([
   {
     kind: 'NOTIFY_ON_STATE',
     schemaVersion: 1,
-    spec: z.strictObject({ state: z.enum(['OPEN', 'CLOSED']), channel: z.enum(['PUSH']) }),
+    executionSupported: true,
+    spec: z.strictObject({
+      state: z.enum(['OPEN', 'CLOSED']),
+      channel: z.enum(['PUSH']),
+      testCase: z.string().optional(),
+    }),
   },
 ]);
 

@@ -1,4 +1,8 @@
 import mongoose from 'mongoose';
+import {
+  AUTOMATION_CONCURRENCY_BARRIER_COLLECTION,
+  AutomationConcurrencyBarrierModel,
+} from '../models/automation-concurrency-barrier.model.js';
 import { AutomationRuleModel } from '../models/automation-rule.model.js';
 import { ModuleConfigurationModel } from '../models/module-configuration.model.js';
 import { ReportedStateModel } from '../models/reported-state.model.js';
@@ -17,6 +21,7 @@ export const AUTOMATION_DOMAIN_MODELS = [
 export const AUTOMATION_MIGRATION_COLLECTION = 'automation_migrations';
 export const AUTOMATION_FOUNDATION_MIGRATION_ID = 'tkt-018-automation-foundation';
 export const AUTOMATION_HTTP_MIGRATION_ID = 'tkt-019.2-automation-http-idempotency';
+export const AUTOMATION_RULES_MIGRATION_ID = 'tkt-020-automation-rules';
 
 export class AutomationSchemaNotReadyError extends Error {
   override readonly name = 'AutomationSchemaNotReadyError';
@@ -89,8 +94,32 @@ export const CRITICAL_INDEXES: readonly CollectionIndexSpec[] = [
         unique: true,
         partialFilterExpression: { supersedesRuleId: { $type: 'objectId' } },
       },
+      {
+        name: 'automation_rule_current_family_unique',
+        key: { ruleFamilyId: 1 },
+        unique: true,
+        partialFilterExpression: { status: { $in: ['DRAFT', 'ENABLED', 'DISABLED'] } },
+      },
+      {
+        name: 'automation_rule_family_definition_version_unique',
+        key: { ruleFamilyId: 1, definitionVersion: 1 },
+        unique: true,
+      },
+      {
+        name: 'automation_rule_current_module_definition_unique',
+        key: { moduleId: 1, definitionHash: 1 },
+        unique: true,
+        partialFilterExpression: {
+          status: { $in: ['DRAFT', 'ENABLED', 'DISABLED'] },
+          moduleId: { $type: 'objectId' },
+        },
+      },
       { name: 'automation_rule_vehicle_status_idx', key: { vehicleId: 1, status: 1 } },
       { name: 'automation_rule_module_status_idx', key: { moduleId: 1, status: 1 } },
+      {
+        name: 'automation_rule_module_created_id_idx',
+        key: { moduleId: 1, createdAt: 1, _id: 1 },
+      },
     ],
   },
   {
@@ -121,6 +150,7 @@ export const CRITICAL_INDEXES: readonly CollectionIndexSpec[] = [
 /** Durable collections whose records must never be purged automatically. */
 export const NO_TTL_COLLECTIONS = [
   ...AUTOMATION_DOMAIN_MODELS.map((model) => model.collection.name),
+  AUTOMATION_CONCURRENCY_BARRIER_COLLECTION,
   AUTOMATION_MIGRATION_COLLECTION,
 ];
 
@@ -255,6 +285,20 @@ export async function assertAutomationHttpMigrationRecorded(db: MongoDb): Promis
   }
 }
 
+export async function isAutomationRulesMigrationRecorded(db: MongoDb): Promise<boolean> {
+  return (
+    (await db
+      .collection<{ _id: string }>(AUTOMATION_MIGRATION_COLLECTION)
+      .findOne({ _id: AUTOMATION_RULES_MIGRATION_ID }, { maxTimeMS: 500 })) !== null
+  );
+}
+
+export async function assertAutomationRulesMigrationRecorded(db: MongoDb): Promise<void> {
+  if (!(await isAutomationRulesMigrationRecorded(db))) {
+    throw new AutomationSchemaNotReadyError('Automation rules migration has not been applied');
+  }
+}
+
 /** Transactions (snapshot, majority) require a writable replica-set primary. */
 export async function assertWritableReplicaSetPrimary(db: MongoDb): Promise<void> {
   let hello: { setName?: unknown; isWritablePrimary?: unknown };
@@ -285,6 +329,7 @@ export async function assertAutomationDatabaseReady(
   await assertCriticalAutomationIndexes(db);
   await assertAutomationFoundationMigrationRecorded(db);
   await assertAutomationHttpMigrationRecorded(db);
+  await assertAutomationRulesMigrationRecorded(db);
 }
 
 /**
@@ -315,4 +360,20 @@ export async function ensureDevelopmentDatabaseSchema(
     }
   }
   await AutomationIdempotencyRecordModel.createIndexes();
+  await ensureConcurrencyBarrierCollection();
+}
+
+/**
+ * Runtime-lock collection for vehicle-wide write barriers. It has no secondary index and the
+ * first barrier upsert would create it implicitly inside the transaction; creating it eagerly
+ * is idempotent and keeps that first transaction from paying for DDL.
+ */
+export async function ensureConcurrencyBarrierCollection(): Promise<void> {
+  try {
+    await AutomationConcurrencyBarrierModel.createCollection();
+  } catch (error) {
+    if (!(error instanceof Error) || !/already exists|NamespaceExists/i.test(error.message)) {
+      throw error;
+    }
+  }
 }

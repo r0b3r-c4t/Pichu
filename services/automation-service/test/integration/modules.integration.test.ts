@@ -9,6 +9,7 @@ import type {
   NonceStore,
 } from '@pichu/internal-auth-adapters/types';
 import { createApp } from '../../src/app.js';
+import { applyAutomationRuleMigration } from '../../src/database/automation-rule-migration.js';
 import {
   AUTOMATION_DOMAIN_MODELS,
   AUTOMATION_HTTP_MIGRATION_ID,
@@ -228,6 +229,7 @@ before(async () => {
   await connectDatabase(mongo.uri);
   await applyAutomationMigration(db());
   await applyAutomationHttpMigration(db());
+  await applyAutomationRuleMigration(db());
 });
 
 after(async () => {

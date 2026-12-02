@@ -74,6 +74,17 @@ import {
   memberLeaveResponseSchema,
   memberListResponseSchema,
   memberMutationResponseSchema,
+  automationRuleArchiveRequestSchema,
+  automationRuleCreateRequestSchema,
+  automationRuleDisableRequestSchema,
+  automationRuleEnableRequestSchema,
+  automationRuleHistoryParamsSchema,
+  automationRuleHistoryQuerySchema,
+  automationRuleListQuerySchema,
+  automationRuleListResponseSchema,
+  automationRuleParamsSchema,
+  automationRuleSchema,
+  automationRuleSupersedeRequestSchema,
   moduleConfigurationCreateRequestSchema,
   moduleConfigurationParamsSchema,
   moduleConfigurationSchema,
@@ -1267,13 +1278,21 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
     /** Upstream list query; the actor is always derived from the verified JWT. */
     const actorListQuery = (
       request: FastifyRequest,
-      query: { limit?: number; cursor?: string; status?: string },
+      query: {
+        limit?: number;
+        cursor?: string;
+        status?: string;
+        includeArchived?: boolean | string;
+      },
     ): string => {
       const userId = extractUserId(request.headers.authorization, env.JWT_SECRET, env);
       const params = new URLSearchParams({ userId: userId ?? '' });
       if (query.limit !== undefined) params.set('limit', String(query.limit));
       if (query.cursor !== undefined) params.set('cursor', query.cursor);
       if (query.status !== undefined) params.set('status', query.status);
+      if (query.includeArchived !== undefined) {
+        params.set('includeArchived', String(query.includeArchived));
+      }
       return params.toString();
     };
 
@@ -2031,6 +2050,236 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
         },
       },
     );
+
+    type AutomationRuleRoute = {
+      Params: { vehicleId: string; moduleId: string; ruleId: string };
+    };
+    const ruleResponseSchema = jsonSchema(automationRuleSchema);
+    const ruleBase = '/api/vehicles/:vehicleId/modules/:moduleId/rules';
+
+    app.post<{ Params: { vehicleId: string; moduleId: string } }>(ruleBase, {
+      schema: {
+        tags: ['Automation'],
+        summary: 'Create a draft automation rule',
+        description:
+          'Validates current verified SUNROOF CLOSE capability evidence. Creation never executes a physical action.',
+        security: [{ bearerAuth: [] }],
+        headers: moduleMutationHeaders,
+        params: jsonSchema(moduleParamsSchema),
+        body: jsonSchema(automationRuleCreateRequestSchema),
+        response: {
+          ...vehicleCommonErrors,
+          200: ruleResponseSchema,
+          201: ruleResponseSchema,
+        },
+      },
+      handler: async (request, reply) => {
+        const params = moduleParamsSchema.safeParse(request.params);
+        const body = automationRuleCreateRequestSchema.safeParse(request.body);
+        if (!params.success || !body.success || !validModuleMutation(request))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid rule creation request or Idempotency-Key',
+          });
+        return proxyAutomation(
+          request,
+          reply,
+          'POST',
+          `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/rules`,
+          body.data,
+        );
+      },
+    });
+
+    app.get<{ Params: { vehicleId: string; moduleId: string } }>(ruleBase, {
+      schema: {
+        tags: ['Automation'],
+        summary: 'List current automation rules for a module',
+        security: [{ bearerAuth: [] }],
+        params: jsonSchema(moduleParamsSchema),
+        querystring: jsonSchema(automationRuleListQuerySchema),
+        response: { ...vehicleCommonErrors, 200: jsonSchema(automationRuleListResponseSchema) },
+      },
+      handler: async (request, reply) => {
+        const params = moduleParamsSchema.safeParse(request.params);
+        const query = automationRuleListQuerySchema.safeParse(request.query);
+        if (!params.success || !query.success)
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid rule list query',
+          });
+        return proxyAutomation(
+          request,
+          reply,
+          'GET',
+          `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/rules?${actorListQuery(request, query.data)}`,
+        );
+      },
+    });
+
+    app.get<{ Params: { vehicleId: string; moduleId: string; ruleFamilyId: string } }>(
+      `${ruleBase}/families/:ruleFamilyId/history`,
+      {
+        schema: {
+          tags: ['Automation'],
+          summary: 'List all versions in an automation rule family',
+          description: 'History may include archived definitions.',
+          security: [{ bearerAuth: [] }],
+          params: jsonSchema(automationRuleHistoryParamsSchema),
+          querystring: jsonSchema(automationRuleHistoryQuerySchema),
+          response: { ...vehicleCommonErrors, 200: jsonSchema(automationRuleListResponseSchema) },
+        },
+        handler: async (request, reply) => {
+          const params = automationRuleHistoryParamsSchema.safeParse(request.params);
+          const query = automationRuleHistoryQuerySchema.safeParse(request.query);
+          if (!params.success || !query.success)
+            return sendProxyResult(reply, getRequestId(request), 400, {
+              message: 'Invalid rule history request',
+            });
+          return proxyAutomation(
+            request,
+            reply,
+            'GET',
+            `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/rules/families/${params.data.ruleFamilyId}/history?${actorListQuery(request, query.data)}`,
+          );
+        },
+      },
+    );
+
+    app.get<AutomationRuleRoute>(`${ruleBase}/:ruleId`, {
+      schema: {
+        tags: ['Automation'],
+        summary: 'Get one automation rule',
+        security: [{ bearerAuth: [] }],
+        params: jsonSchema(automationRuleParamsSchema),
+        response: { ...vehicleCommonErrors, 200: ruleResponseSchema },
+      },
+      handler: async (request, reply) => {
+        const params = automationRuleParamsSchema.safeParse(request.params);
+        if (!params.success || !zodEmptyQuery(request.query))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid rule request',
+          });
+        const userId = extractUserId(request.headers.authorization, env.JWT_SECRET, env);
+        return proxyAutomation(
+          request,
+          reply,
+          'GET',
+          `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/rules/${params.data.ruleId}?userId=${userId ?? ''}`,
+        );
+      },
+    });
+
+    app.post<AutomationRuleRoute>(`${ruleBase}/:ruleId/supersede`, {
+      schema: {
+        tags: ['Automation'],
+        summary: 'Supersede an immutable automation rule definition',
+        security: [{ bearerAuth: [] }],
+        headers: moduleMutationHeaders,
+        params: jsonSchema(automationRuleParamsSchema),
+        body: jsonSchema(automationRuleSupersedeRequestSchema),
+        response: {
+          ...vehicleCommonErrors,
+          200: ruleResponseSchema,
+          201: ruleResponseSchema,
+        },
+      },
+      handler: async (request, reply) => {
+        const params = automationRuleParamsSchema.safeParse(request.params);
+        const body = automationRuleSupersedeRequestSchema.safeParse(request.body);
+        if (!params.success || !body.success || !validModuleMutation(request))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid rule supersede request or Idempotency-Key',
+          });
+        return proxyAutomation(
+          request,
+          reply,
+          'POST',
+          `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/rules/${params.data.ruleId}/supersede`,
+          body.data,
+        );
+      },
+    });
+
+    const registerRuleStatusMutation = (
+      action: 'enable' | 'disable',
+      bodySchema:
+        typeof automationRuleEnableRequestSchema | typeof automationRuleDisableRequestSchema,
+    ) => {
+      app.post<AutomationRuleRoute>(`${ruleBase}/:ruleId/${action}`, {
+        schema: {
+          tags: ['Automation'],
+          summary: `${action === 'enable' ? 'Enable' : 'Disable'} an automation rule (OWNER only)`,
+          description:
+            action === 'enable'
+              ? 'The production catalog has no executor; after authorization this operation responds 422 EXECUTION_UNAVAILABLE and the rule is never enabled.'
+              : 'Administrative transition only; it does not contact Device Service.',
+          security: [{ bearerAuth: [] }],
+          headers: moduleMutationHeaders,
+          params: jsonSchema(automationRuleParamsSchema),
+          body: jsonSchema(bodySchema),
+          response: {
+            ...vehicleCommonErrors,
+            200: ruleResponseSchema,
+            ...(action === 'enable'
+              ? {
+                  422: {
+                    ...vehicleErrorResponseWithExample(
+                      'EXECUTION_UNAVAILABLE',
+                      'Execution is unavailable for the production rule catalog',
+                    ),
+                    description:
+                      'EXECUTION_UNAVAILABLE: the production rule catalog has no executor, so rules cannot be enabled',
+                  },
+                }
+              : {}),
+          },
+        },
+        handler: async (request, reply) => {
+          const params = automationRuleParamsSchema.safeParse(request.params);
+          const body = bodySchema.safeParse(request.body);
+          if (!params.success || !body.success || !validModuleMutation(request))
+            return sendProxyResult(reply, getRequestId(request), 400, {
+              message: `Invalid rule ${action} request or Idempotency-Key`,
+            });
+          return proxyAutomation(
+            request,
+            reply,
+            'POST',
+            `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/rules/${params.data.ruleId}/${action}`,
+            body.data,
+          );
+        },
+      });
+    };
+    registerRuleStatusMutation('enable', automationRuleEnableRequestSchema);
+    registerRuleStatusMutation('disable', automationRuleDisableRequestSchema);
+
+    app.delete<AutomationRuleRoute>(`${ruleBase}/:ruleId`, {
+      schema: {
+        tags: ['Automation'],
+        summary: 'Archive an automation rule (OWNER only)',
+        description: 'Terminal administrative transition; it does not contact Device Service.',
+        security: [{ bearerAuth: [] }],
+        headers: moduleMutationHeaders,
+        params: jsonSchema(automationRuleParamsSchema),
+        body: jsonSchema(automationRuleArchiveRequestSchema),
+        response: { ...vehicleCommonErrors, 200: ruleResponseSchema },
+      },
+      handler: async (request, reply) => {
+        const params = automationRuleParamsSchema.safeParse(request.params);
+        const body = automationRuleArchiveRequestSchema.safeParse(request.body);
+        if (!params.success || !body.success || !validModuleMutation(request))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid rule archive request or Idempotency-Key',
+          });
+        return proxyAutomation(
+          request,
+          reply,
+          'DELETE',
+          `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/rules/${params.data.ruleId}`,
+          body.data,
+        );
+      },
+    });
 
     const deviceDetailExample = {
       deviceId: '507f1f77bcf86cd799439015',

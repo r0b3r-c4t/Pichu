@@ -271,7 +271,7 @@ export async function retireVehicleModule(
 
     const openRules = await AutomationRuleModel.find({
       moduleId: module._id,
-      status: { $in: ['DRAFT', 'DISABLED'] },
+      status: { $ne: 'ARCHIVED' },
     })
       .select({ _id: 1, revision: 1 })
       .session(activeSession)

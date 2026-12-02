@@ -6,6 +6,7 @@ import type { NonceStore } from '@pichu/internal-auth-adapters/types';
 import { assertAutomationDatabaseReady } from './database/bootstrap.js';
 import { docsRoutes } from './routes/docs.js';
 import { moduleRoutes } from './routes/modules.js';
+import { ruleRoutes } from './routes/rules.js';
 import type { AutomationDeviceClient } from './services/device-client.service.js';
 import type { AutomationVehicleClient } from './services/vehicle-client.service.js';
 
@@ -111,20 +112,63 @@ export function createApp(dependencies: AutomationAppDependencies = {}): Fastify
           route: '/vehicles/:vehicleId/modules/:moduleId/configurations/:version',
           senders: ['api-gateway'],
         },
+        ruleCreate: {
+          method: 'POST',
+          route: '/vehicles/:vehicleId/modules/:moduleId/rules',
+          senders: ['api-gateway'],
+        },
+        ruleList: {
+          method: 'GET',
+          route: '/vehicles/:vehicleId/modules/:moduleId/rules',
+          senders: ['api-gateway'],
+        },
+        ruleGet: {
+          method: 'GET',
+          route: '/vehicles/:vehicleId/modules/:moduleId/rules/:ruleId',
+          senders: ['api-gateway'],
+        },
+        ruleHistory: {
+          method: 'GET',
+          route: '/vehicles/:vehicleId/modules/:moduleId/rules/families/:ruleFamilyId/history',
+          senders: ['api-gateway'],
+        },
+        ruleSupersede: {
+          method: 'POST',
+          route: '/vehicles/:vehicleId/modules/:moduleId/rules/:ruleId/supersede',
+          senders: ['api-gateway'],
+        },
+        ruleEnable: {
+          method: 'POST',
+          route: '/vehicles/:vehicleId/modules/:moduleId/rules/:ruleId/enable',
+          senders: ['api-gateway'],
+        },
+        ruleDisable: {
+          method: 'POST',
+          route: '/vehicles/:vehicleId/modules/:moduleId/rules/:ruleId/disable',
+          senders: ['api-gateway'],
+        },
+        ruleArchive: {
+          method: 'DELETE',
+          route: '/vehicles/:vehicleId/modules/:moduleId/rules/:ruleId',
+          senders: ['api-gateway'],
+        },
       },
       routes: async (scope) => {
-        await scope.register(moduleRoutes, {
-          clientConfig: {
-            environment: dependencies.internalAuth!.environment,
-            keyring: dependencies.runtimeConfig!.outboundKeyring,
-            sender: 'automation-service',
-            tlsCaPath: dependencies.runtimeConfig!.tlsCaPath,
-          },
+        const clientConfig = {
+          environment: dependencies.internalAuth!.environment,
+          keyring: dependencies.runtimeConfig!.outboundKeyring,
+          sender: 'automation-service' as const,
+          tlsCaPath: dependencies.runtimeConfig!.tlsCaPath,
+        };
+        const routeOptions = {
+          clientConfig,
           vehicleServiceUrl: dependencies.runtimeConfig!.vehicleServiceUrl,
           deviceServiceUrl: dependencies.runtimeConfig!.deviceServiceUrl,
           vehicleClientFactory: dependencies.moduleClients?.vehicle,
           deviceClientFactory: dependencies.moduleClients?.device,
-        });
+        };
+        await scope.register(moduleRoutes, routeOptions);
+        await scope.register(ruleRoutes, routeOptions);
       },
     });
   }

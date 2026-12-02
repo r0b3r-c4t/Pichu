@@ -452,6 +452,24 @@ async function main(): Promise<void> {
       '--postflight',
       automationEnv,
     );
+    await runMigration(
+      automationCwd,
+      'src/scripts/automation-rule-migration.ts',
+      '--preflight',
+      automationEnv,
+    );
+    await runMigration(
+      automationCwd,
+      'src/scripts/automation-rule-migration.ts',
+      '--apply',
+      automationEnv,
+    );
+    await runMigration(
+      automationCwd,
+      'src/scripts/automation-rule-migration.ts',
+      '--postflight',
+      automationEnv,
+    );
 
     const identityChild = startProcess(
       'identity-service',

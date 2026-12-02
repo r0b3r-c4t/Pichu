@@ -497,13 +497,203 @@ export type AutomationToVehicleInternalHeaders = z.infer<
   typeof automationToVehicleInternalHeadersSchema
 >;
 
-export const automationRuleSchema = z.strictObject({
-  id: objectIdSchema,
-  vehicleId: objectIdSchema,
-  enabled: z.boolean(),
-  definition: z.record(z.string(), z.unknown()),
+export const RULE_LIST_LIMIT_MAX = 100;
+export const LOCAL_TIME_PATTERN = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+/** Closed for TKT-020; new kinds require an explicit versioned catalog entry. */
+export const ruleKindSchema = z.literal('SUNROOF_SCHEDULED_ACTION');
+export type RuleKind = z.infer<typeof ruleKindSchema>;
+
+export const sunroofScheduledActionV1SpecSchema = z.strictObject({
+  trigger: z.strictObject({
+    kind: z.literal('DAILY_TIME'),
+    localTime: z.string().regex(LOCAL_TIME_PATTERN, 'localTime must use 24-hour HH:mm format'),
+    timeZone: z
+      .string()
+      .max(64)
+      .refine((value) => Intl.supportedValuesOf('timeZone').includes(value), {
+        message: 'timeZone must be a canonical IANA time zone',
+      }),
+  }),
+  action: z.strictObject({
+    kind: z.literal('MODULE_ACTION'),
+    action: z.literal('CLOSE'),
+  }),
 });
+export type SunroofScheduledActionV1Spec = z.infer<typeof sunroofScheduledActionV1SpecSchema>;
+
+export const automationRuleDefinitionSchema = z.strictObject({
+  kind: ruleKindSchema,
+  schemaVersion: z.literal(1),
+  spec: sunroofScheduledActionV1SpecSchema,
+});
+export type AutomationRuleDefinition = z.infer<typeof automationRuleDefinitionSchema>;
+
+export const automationRuleStatusSchema = z.enum(['DRAFT', 'ENABLED', 'DISABLED', 'ARCHIVED']);
+export type AutomationRuleStatus = z.infer<typeof automationRuleStatusSchema>;
+
+/**
+ * Administrative compatibility only. None of these values promise scheduling, delivery or a
+ * physical actuator result.
+ */
+export const effectiveEligibilityStatusSchema = z.enum([
+  'COMPATIBLE_BUT_UNSUPPORTED',
+  'MODULE_INCOMPATIBLE',
+  'CAPABILITY_UNVERIFIED',
+  'CAPABILITY_EXPIRED',
+  'CAPABILITY_INVALIDATED',
+  'CAPABILITY_WITHDRAWN',
+  'MODULE_RETIRED',
+  'MODULE_ADMINISTRATIVELY_DISABLED',
+  'DEVICE_NOT_OPERATIONAL',
+  'CREDENTIAL_UNUSABLE',
+  'PROTOCOL_INCOMPATIBLE',
+  'CAPABILITY_VERSION_INCOMPATIBLE',
+  'ACTION_UNSUPPORTED',
+  'UPSTREAM_UNAVAILABLE',
+]);
+export type EffectiveEligibilityStatus = z.infer<typeof effectiveEligibilityStatusSchema>;
+
+export const automationRuleEffectiveEligibilitySchema = z.strictObject({
+  status: effectiveEligibilityStatusSchema,
+  reason: z.string().trim().min(1).max(256).nullable(),
+  evaluatedAt: dateTimeSchema,
+});
+export type AutomationRuleEffectiveEligibility = z.infer<
+  typeof automationRuleEffectiveEligibilitySchema
+>;
+
+export const automationRuleExecutionSupportSchema = z.enum(['UNSUPPORTED', 'SUPPORTED']);
+export type AutomationRuleExecutionSupport = z.infer<typeof automationRuleExecutionSupportSchema>;
+
+export const automationRuleArchiveReasonSchema = z.enum([
+  'ADMINISTRATIVE',
+  'SUPERSEDED',
+  'MODULE_RETIRED',
+]);
+
+export const automationRuleSchema = z
+  .strictObject({
+    ruleId: objectIdSchema,
+    ruleFamilyId: objectIdSchema,
+    vehicleId: objectIdSchema,
+    moduleId: objectIdSchema,
+    definitionVersion: positiveSafeIntegerSchema,
+    definition: automationRuleDefinitionSchema,
+    definitionHash: z
+      .string()
+      .regex(/^sha256:[a-f0-9]{64}$/, 'Invalid domain-separated SHA-256 digest'),
+    supersedesRuleId: objectIdSchema.nullable(),
+    administrativeStatus: automationRuleStatusSchema,
+    revision: nonNegativeSafeIntegerSchema,
+    effectiveEligibility: automationRuleEffectiveEligibilitySchema,
+    executionSupport: automationRuleExecutionSupportSchema,
+    createdAt: dateTimeSchema,
+    updatedAt: dateTimeSchema,
+    archivedAt: dateTimeSchema.nullable(),
+    archiveReason: automationRuleArchiveReasonSchema.nullable(),
+  })
+  .superRefine((rule, context) => {
+    const archived = rule.administrativeStatus === 'ARCHIVED';
+    if (archived !== (rule.archivedAt !== null && rule.archiveReason !== null)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['archivedAt'],
+        message: 'Archive metadata must be present exactly when the rule is ARCHIVED',
+      });
+    }
+  });
 export type AutomationRule = z.infer<typeof automationRuleSchema>;
+
+export const automationRuleParamsSchema = z.strictObject({
+  vehicleId: objectIdSchema,
+  moduleId: objectIdSchema,
+  ruleId: objectIdSchema,
+});
+export type AutomationRuleParams = z.infer<typeof automationRuleParamsSchema>;
+
+export const automationRuleHistoryParamsSchema = z.strictObject({
+  vehicleId: objectIdSchema,
+  moduleId: objectIdSchema,
+  ruleFamilyId: objectIdSchema,
+});
+export type AutomationRuleHistoryParams = z.infer<typeof automationRuleHistoryParamsSchema>;
+
+export const automationRuleCreateRequestSchema = z.strictObject({
+  definition: automationRuleDefinitionSchema,
+});
+export type AutomationRuleCreateRequest = z.infer<typeof automationRuleCreateRequestSchema>;
+
+export const internalAutomationRuleCreateRequestSchema = automationRuleCreateRequestSchema.extend({
+  userId: objectIdSchema,
+});
+export type InternalAutomationRuleCreateRequest = z.infer<
+  typeof internalAutomationRuleCreateRequestSchema
+>;
+
+export const automationRuleSupersedeRequestSchema = z.strictObject({
+  expectedRevision: nonNegativeSafeIntegerSchema,
+  definition: automationRuleDefinitionSchema,
+});
+export type AutomationRuleSupersedeRequest = z.infer<typeof automationRuleSupersedeRequestSchema>;
+
+export const internalAutomationRuleSupersedeRequestSchema =
+  automationRuleSupersedeRequestSchema.extend({
+    userId: objectIdSchema,
+  });
+export type InternalAutomationRuleSupersedeRequest = z.infer<
+  typeof internalAutomationRuleSupersedeRequestSchema
+>;
+
+export const automationRuleStatusTransitionRequestSchema = z.strictObject({
+  expectedRevision: nonNegativeSafeIntegerSchema,
+});
+export const automationRuleEnableRequestSchema = automationRuleStatusTransitionRequestSchema;
+export const automationRuleDisableRequestSchema = automationRuleStatusTransitionRequestSchema;
+export const automationRuleArchiveRequestSchema = automationRuleStatusTransitionRequestSchema;
+export type AutomationRuleEnableRequest = z.infer<typeof automationRuleEnableRequestSchema>;
+export type AutomationRuleDisableRequest = z.infer<typeof automationRuleDisableRequestSchema>;
+export type AutomationRuleArchiveRequest = z.infer<typeof automationRuleArchiveRequestSchema>;
+
+export const internalAutomationRuleEnableRequestSchema = automationRuleEnableRequestSchema.extend({
+  userId: objectIdSchema,
+});
+export const internalAutomationRuleDisableRequestSchema = automationRuleDisableRequestSchema.extend(
+  { userId: objectIdSchema },
+);
+export const internalAutomationRuleArchiveRequestSchema = automationRuleArchiveRequestSchema.extend(
+  { userId: objectIdSchema },
+);
+
+export const automationRuleListCursorSchema = moduleListCursorSchema;
+export const automationRuleListQuerySchema = z.strictObject({
+  cursor: automationRuleListCursorSchema.optional(),
+  limit: z.coerce.number().int().min(1).max(RULE_LIST_LIMIT_MAX).default(20),
+  status: automationRuleStatusSchema.optional(),
+  includeArchived: z.enum(['true', 'false']).optional().default('false'),
+});
+export type AutomationRuleListQuery = z.infer<typeof automationRuleListQuerySchema>;
+
+export const internalAutomationRuleListQuerySchema = automationRuleListQuerySchema.extend({
+  userId: objectIdSchema,
+});
+export type InternalAutomationRuleListQuery = z.infer<typeof internalAutomationRuleListQuerySchema>;
+
+export const automationRuleListResponseSchema = z.strictObject({
+  rules: z.array(automationRuleSchema).max(RULE_LIST_LIMIT_MAX),
+  nextCursor: automationRuleListCursorSchema.nullable(),
+});
+export type AutomationRuleListResponse = z.infer<typeof automationRuleListResponseSchema>;
+
+export const automationRuleHistoryQuerySchema = z.strictObject({
+  cursor: automationRuleListCursorSchema.optional(),
+  limit: z.coerce.number().int().min(1).max(RULE_LIST_LIMIT_MAX).default(20),
+});
+export type AutomationRuleHistoryQuery = z.infer<typeof automationRuleHistoryQuerySchema>;
+
+export const internalAutomationRuleHistoryQuerySchema = automationRuleHistoryQuerySchema.extend({
+  userId: objectIdSchema,
+});
 
 export const reportedStateSchema = z.strictObject({
   moduleId: objectIdSchema,

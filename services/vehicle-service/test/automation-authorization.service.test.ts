@@ -4,6 +4,7 @@ import type {
   AutomationModuleDescriptor,
   InternalModulePermissionEvaluationRequest,
 } from '@pichu/contracts';
+import { internalModulePermissionEvaluationRequestSchema } from '@pichu/contracts';
 import { Types } from 'mongoose';
 import {
   createResourceAuthorizationService,
@@ -78,6 +79,8 @@ function createWorld() {
   };
   let grantExpiresAt: Date | null = null;
   let batchGrantQueries = 0;
+  let singleGrantQueries = 0;
+  let grantEverything = false;
   const persistence: AuthorizationPersistence = {
     async findVehicle(id, status) {
       return vehicle._id.equals(id) && (!status || vehicle.status === status) ? vehicle : null;
@@ -90,6 +93,9 @@ function createWorld() {
       return [owner, member].find((candidate) => candidate.userId.equals(userId)) ?? null;
     },
     async findEffectiveGrantId(_key: GrantBindingKey, request: EffectiveGrantRequest, now: Date) {
+      singleGrantQueries += 1;
+      // A hostile persistence that "grants" every permission still cannot mint OWNER_ROLE.
+      if (grantEverything) return new Types.ObjectId();
       return request.permissions.includes('module:configure') &&
         grantExpiresAt !== null &&
         grantExpiresAt > now
@@ -145,6 +151,13 @@ function createWorld() {
     },
     batchGrantQueries() {
       return batchGrantQueries;
+    },
+    owner,
+    singleGrantQueries() {
+      return singleGrantQueries;
+    },
+    grantEverything(value: boolean) {
+      grantEverything = value;
     },
   };
 }
@@ -333,5 +346,181 @@ test('batch fails closed for inactive membership and archived vehicle', async ()
     (await world.service.evaluateBatch({ pathVehicleId: world.vehicleId, request })).results[0]
       ?.decision,
     { allowed: false, reason: 'VEHICLE_UNAVAILABLE_OR_INCONSISTENT' },
+  );
+});
+
+// ---------------------------------------------------------------------------------------------
+// TKT-020: `vehicle:manage` over the Automation boundary is OWNER_ROLE only. The HTTP mock used by
+// services/automation-service/test/integration/rules.integration.test.ts replicates exactly these
+// decisions; grant semantics for ONLINE / ANY / BLE_OFFLINE live in resource-authorization.test.ts
+// ("grant criteria pin exact subject, scope, resource, channel, window, and expiry-by-channel
+// semantics") and test/integration/vehicle.integration.test.ts (TKT-013 tests 29 and 30).
+// ---------------------------------------------------------------------------------------------
+
+function manageRequest(
+  world: ReturnType<typeof createWorld>,
+  userId: Types.ObjectId,
+  overrides: Record<string, unknown> = {},
+): InternalModulePermissionEvaluationRequest {
+  return {
+    vehicleId: world.vehicleId.toHexString(),
+    userId: userId.toHexString(),
+    permission: 'vehicle:manage',
+    channel: 'ONLINE',
+    resource: { type: 'VEHICLE' },
+    ...overrides,
+  } as InternalModulePermissionEvaluationRequest;
+}
+
+test('vehicle:manage is granted only by OWNER_ROLE; membership permission and grants never replace it', async () => {
+  const world = createWorld();
+  const ownerDecision = await world.service.evaluate({
+    pathVehicleId: world.vehicleId,
+    request: manageRequest(world, world.ownerId),
+  });
+  assert.equal(ownerDecision.allowed, true);
+  assert.equal(
+    ownerDecision.allowed && ownerDecision.membershipId,
+    world.owner._id.toHexString(),
+    'the OWNER membership is the decision source',
+  );
+
+  // MEMBER carrying vehicle:manage in the membership: allowed by Vehicle's base check, then
+  // downgraded by the Automation gate because the source is not OWNER_ROLE.
+  assert.deepEqual(
+    await world.service.evaluate({
+      pathVehicleId: world.vehicleId,
+      request: manageRequest(world, world.memberId),
+    }),
+    { allowed: false, reason: 'OWNER_PERMISSION_FORBIDDEN' },
+  );
+
+  // MEMBER without vehicle:manage: not grantable, so no grant is even looked up and a persistence
+  // that would grant everything cannot escalate.
+  world.member.permissions = ['vehicle:read', 'module:read'];
+  world.setGrantExpiry(new Date('2099-01-01T00:00:00.000Z'));
+  world.grantEverything(true);
+  assert.deepEqual(
+    await world.service.evaluate({
+      pathVehicleId: world.vehicleId,
+      request: manageRequest(world, world.memberId),
+    }),
+    { allowed: false, reason: 'PERMISSION_NOT_GRANTED' },
+  );
+  assert.equal(world.singleGrantQueries(), 0, 'vehicle:manage never consults AccessGrants');
+});
+
+test('vehicle:manage is denied for inactive memberships, strangers, archived vehicles and mismatched context', async () => {
+  const world = createWorld();
+  const evaluate = (request: InternalModulePermissionEvaluationRequest, path = world.vehicleId) =>
+    world.service.evaluate({ pathVehicleId: path, request });
+
+  // Suspended and revoked memberships (OWNER included) fail closed.
+  world.member.status = 'SUSPENDED';
+  world.member.suspendedAt = NOW;
+  assert.deepEqual(await evaluate(manageRequest(world, world.memberId)), {
+    allowed: false,
+    reason: 'MEMBERSHIP_INACTIVE_OR_MISSING',
+  });
+  world.member.status = 'ACTIVE';
+  world.member.suspendedAt = null;
+  // A suspended or revoked OWNER membership leaves the vehicle without a verifiable canonical
+  // owner, so the whole vehicle is reported unavailable/inconsistent (HTTP 404 in Automation).
+  world.owner.status = 'SUSPENDED';
+  world.owner.suspendedAt = NOW;
+  assert.deepEqual(await evaluate(manageRequest(world, world.ownerId)), {
+    allowed: false,
+    reason: 'VEHICLE_UNAVAILABLE_OR_INCONSISTENT',
+  });
+  world.owner.status = 'ACTIVE';
+  world.owner.suspendedAt = null;
+  world.owner.status = 'REVOKED';
+  world.owner.revokedAt = NOW;
+  assert.deepEqual(await evaluate(manageRequest(world, world.ownerId)), {
+    allowed: false,
+    reason: 'VEHICLE_UNAVAILABLE_OR_INCONSISTENT',
+  });
+  world.owner.status = 'ACTIVE';
+  world.owner.revokedAt = null;
+  assert.equal((await evaluate(manageRequest(world, world.ownerId))).allowed, true);
+
+  // A user with no membership on the vehicle.
+  assert.deepEqual(await evaluate(manageRequest(world, new Types.ObjectId())), {
+    allowed: false,
+    reason: 'MEMBERSHIP_INACTIVE_OR_MISSING',
+  });
+
+  // Cross-vehicle: the path and the body must name the same vehicle, and an unknown vehicle fails.
+  const foreign = new Types.ObjectId();
+  assert.deepEqual(await evaluate(manageRequest(world, world.ownerId), foreign), {
+    allowed: false,
+    reason: 'INVALID_CONTEXT',
+  });
+  assert.deepEqual(
+    await evaluate(
+      manageRequest(world, world.ownerId, { vehicleId: foreign.toHexString() }),
+      foreign,
+    ),
+    { allowed: false, reason: 'VEHICLE_UNAVAILABLE_OR_INCONSISTENT' },
+  );
+
+  // Archived vehicle: even the canonical OWNER is denied.
+  world.vehicle.status = 'ARCHIVED';
+  assert.deepEqual(await evaluate(manageRequest(world, world.ownerId)), {
+    allowed: false,
+    reason: 'VEHICLE_UNAVAILABLE_OR_INCONSISTENT',
+  });
+  world.vehicle.status = 'ACTIVE';
+
+  // VEHICLE scope never carries a module descriptor.
+  assert.deepEqual(
+    await world.service.evaluate({
+      pathVehicleId: world.vehicleId,
+      request: manageRequest(world, world.ownerId),
+      moduleDescriptor: world.descriptor,
+    }),
+    { allowed: false, reason: 'INVALID_SCOPE' },
+  );
+});
+
+test('Automation authorization is ONLINE only: BLE_OFFLINE and ANY never evaluate vehicle:manage', async () => {
+  const world = createWorld();
+  world.grantEverything(true);
+  world.setGrantExpiry(new Date('2099-01-01T00:00:00.000Z'));
+  for (const channel of ['BLE_OFFLINE', 'ANY']) {
+    for (const userId of [world.ownerId, world.memberId]) {
+      assert.deepEqual(
+        await world.service.evaluate({
+          pathVehicleId: world.vehicleId,
+          request: manageRequest(world, userId, { channel }),
+        }),
+        { allowed: false, reason: 'INVALID_CONTEXT' },
+        `${channel} ${userId.toHexString() === world.ownerId.toHexString() ? 'OWNER' : 'MEMBER'}`,
+      );
+    }
+    assert.equal(
+      internalModulePermissionEvaluationRequestSchema.safeParse(
+        manageRequest(world, world.ownerId, { channel }),
+      ).success,
+      false,
+      `the transport contract already rejects ${channel}`,
+    );
+  }
+  assert.equal(world.singleGrantQueries(), 0);
+
+  // The contract also pins which resource each permission may target.
+  for (const request of [
+    manageRequest(world, world.ownerId, {
+      resource: { type: 'MODULE', moduleId: world.descriptor.moduleId, isActive: true },
+    }),
+    manageRequest(world, world.ownerId, { permission: 'module:configure' }),
+    manageRequest(world, world.ownerId, { permission: 'module:actuate' }),
+  ]) {
+    assert.equal(internalModulePermissionEvaluationRequestSchema.safeParse(request).success, false);
+  }
+  assert.equal(
+    internalModulePermissionEvaluationRequestSchema.safeParse(manageRequest(world, world.ownerId))
+      .success,
+    true,
   );
 });

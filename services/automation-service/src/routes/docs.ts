@@ -42,6 +42,10 @@ export const automationOpenApiDocument: OpenAPIV3.Document = {
   tags: [
     { name: 'Health', description: 'Estado del servicio' },
     { name: 'Modules', description: 'Módulos de automatización del vehículo' },
+    {
+      name: 'Rules',
+      description: 'Definiciones administrativas; no implican ejecución física',
+    },
   ],
   paths: {
     '/health': {
@@ -121,6 +125,58 @@ export const automationOpenApiDocument: OpenAPIV3.Document = {
         tags: ['Modules'],
         summary: 'Obtiene configuración',
         responses: { '200': { description: 'Configuración' } },
+      },
+    },
+    '/vehicles/{vehicleId}/modules/{moduleId}/rules': {
+      get: {
+        tags: ['Rules'],
+        summary: 'Lista reglas actuales del módulo',
+        responses: { '200': { description: 'Reglas' } },
+      },
+      post: {
+        tags: ['Rules'],
+        summary: 'Crea una regla DRAFT idempotente',
+        responses: { '201': { description: 'Regla creada' } },
+      },
+    },
+    '/vehicles/{vehicleId}/modules/{moduleId}/rules/{ruleId}': {
+      get: {
+        tags: ['Rules'],
+        summary: 'Obtiene una regla',
+        responses: { '200': { description: 'Regla' } },
+      },
+      delete: {
+        tags: ['Rules'],
+        summary: 'Archiva una regla (OWNER)',
+        responses: { '200': { description: 'Regla archivada' } },
+      },
+    },
+    '/vehicles/{vehicleId}/modules/{moduleId}/rules/{ruleId}/supersede': {
+      post: {
+        tags: ['Rules'],
+        summary: 'Crea una nueva versión inmutable',
+        responses: { '201': { description: 'Regla sucesora' } },
+      },
+    },
+    '/vehicles/{vehicleId}/modules/{moduleId}/rules/{ruleId}/enable': {
+      post: {
+        tags: ['Rules'],
+        summary: 'Rechaza activación mientras no exista ejecutor',
+        responses: { '422': { description: 'EXECUTION_UNAVAILABLE' } },
+      },
+    },
+    '/vehicles/{vehicleId}/modules/{moduleId}/rules/{ruleId}/disable': {
+      post: {
+        tags: ['Rules'],
+        summary: 'Deshabilita una regla (OWNER)',
+        responses: { '200': { description: 'Regla deshabilitada' } },
+      },
+    },
+    '/vehicles/{vehicleId}/modules/{moduleId}/rules/families/{ruleFamilyId}/history': {
+      get: {
+        tags: ['Rules'],
+        summary: 'Lista el historial completo de una familia',
+        responses: { '200': { description: 'Historial, incluidos archivados' } },
       },
     },
   },
