@@ -6,6 +6,10 @@ import { AUTOMATION_DOMAIN_MODELS, CRITICAL_INDEXES } from '../src/database/boot
 import { REPORTED_STATE_VALUE_MAX_BYTES } from '../src/models/automation-constants.js';
 import { AutomationRuleModel } from '../src/models/automation-rule.model.js';
 import { ModuleConfigurationModel } from '../src/models/module-configuration.model.js';
+import {
+  authorizeReportedStateIngestionWrite,
+  isAuthorizedReportedStateIngestionWrite,
+} from '../src/models/reported-state-write-authority.js';
 import { ReportedStateModel } from '../src/models/reported-state.model.js';
 import { VehicleModuleModel } from '../src/models/vehicle-module.model.js';
 import { AutomationWriteProtectionError } from '../src/models/write-guards.js';
@@ -37,7 +41,13 @@ test('schema indexes match the exact critical index specification', () => {
   }
   assert.deepEqual(
     AUTOMATION_DOMAIN_MODELS.map((model) => model.collection.name),
-    ['vehicle_modules', 'module_configurations', 'automation_rules', 'reported_states'],
+    [
+      'vehicle_modules',
+      'module_configurations',
+      'automation_rules',
+      'reported_states',
+      'automation_report_dedupe',
+    ],
   );
 });
 
@@ -57,6 +67,7 @@ test('vehicle modules default to DRAFT, UNVERIFIED, unconfigured and without int
   await module.validate();
   assert.equal(module.status, 'DRAFT');
   assert.equal(module.capabilityVerification.status, 'UNVERIFIED');
+  assert.equal(module.metadata.displayName, null);
   assert.equal(module.desiredConfigurationVersion, null);
   assert.equal(module.appliedConfiguration, null);
   assert.equal(module.desiredOperationalState, null);
@@ -80,6 +91,20 @@ test('vehicle module invariants reject invented capability, state and audit', as
   await invalid(newModule({ desiredConfigurationVersion: 0 }), /desiredConfigurationVersion/);
   await invalid(newModule({ status: 'RETIRED' }), /Retirement audit/);
   await invalid(newModule({ retiredAt: new Date() }), /Retirement audit/);
+  await invalid(newModule({ metadata: { displayName: '' } }), /displayName/);
+  await invalid(newModule({ metadata: { displayName: 'x'.repeat(81) } }), /displayName/);
+  await newModule({
+    status: 'ENABLED',
+    desiredConfigurationVersion: 1,
+    capabilityVerification: {
+      status: 'VERIFIED',
+      capabilityVersion: 1,
+      firmwareVersion: '1.0.0',
+      verifiedAt: new Date('2026-11-30T10:00:00.000Z'),
+      expiresAt: new Date('2026-12-01T10:00:00.000Z'),
+      source: 'device-service',
+    },
+  }).validate();
 });
 
 test('vehicle module save guard holds even when validation is skipped', async () => {
@@ -108,6 +133,14 @@ test('vehicle module save guard holds even when validation is skipped', async ()
 
 test('vehicle module query guards reject bypass shapes before reaching the database', async () => {
   const filter = { _id: id(), revision: 0 };
+  const completeEvidence = {
+    status: 'VERIFIED',
+    capabilityVersion: 1,
+    firmwareVersion: '1.0.0',
+    verifiedAt: new Date('2026-12-01T10:00:00.000Z'),
+    expiresAt: new Date('2026-12-01T11:00:00.000Z'),
+    source: 'device-service',
+  };
   const attempts: Array<() => Promise<unknown>> = [
     () => VehicleModuleModel.updateOne({ _id: id() }, { $set: { status: 'RETIRED' } }),
     () =>
@@ -115,6 +148,11 @@ test('vehicle module query guards reject bypass shapes before reaching the datab
     () =>
       VehicleModuleModel.updateOne(filter, {
         $set: { 'capabilityVerification.status': 'VERIFIED' },
+        $inc: { revision: 1 },
+      }),
+    () =>
+      VehicleModuleModel.findOneAndUpdate(filter, {
+        $set: { status: 'ENABLED', capabilityVerification: completeEvidence },
         $inc: { revision: 1 },
       }),
     () =>
@@ -137,6 +175,14 @@ test('vehicle module query guards reject bypass shapes before reaching the datab
     () => VehicleModuleModel.deleteMany({}),
     () => VehicleModuleModel.findOneAndDelete(filter),
     () => VehicleModuleModel.insertMany([{}]),
+    () =>
+      VehicleModuleModel.bulkWrite([
+        { updateOne: { filter, update: { $set: { status: 'ENABLED' } } } },
+      ]),
+    () =>
+      VehicleModuleModel.bulkSave([
+        newModule({ status: 'ENABLED', capabilityVerification: completeEvidence }),
+      ]),
   ];
   for (const attempt of attempts) {
     await assert.rejects(attempt(), AutomationWriteProtectionError);
@@ -170,15 +216,15 @@ test('module configurations enforce versions and the canonical versioned hash', 
   );
 });
 
-test('module configuration saves fall back to the empty production catalog', async () => {
-  await assert.rejects(newConfiguration().save(), /No approved configuration schema/);
+test('module configuration saves fall back to the strict production catalog', async () => {
+  await assert.rejects(newConfiguration().save(), /do not match the approved schema/);
   await assert.rejects(
     newConfiguration().save({ validateBeforeSave: false }),
     AutomationWriteProtectionError,
   );
   const forged = newConfiguration();
   forged.$locals.configurationCatalog = { size: 1, find: () => ({}) };
-  await assert.rejects(forged.save(), /No approved configuration schema/);
+  await assert.rejects(forged.save(), /do not match the approved schema/);
 });
 
 test('default catalogs ignore NODE_ENV and also guard insertOne', async () => {
@@ -189,7 +235,7 @@ test('default catalogs ignore NODE_ENV and also guard insertOne', async () => {
       else process.env.NODE_ENV = environment;
       await assert.rejects(
         ModuleConfigurationModel.insertOne(newConfiguration().toObject()),
-        /No approved configuration schema/,
+        /do not match the approved schema/,
       );
       await assert.rejects(
         AutomationRuleModel.insertOne(newRule().toObject()),
@@ -214,6 +260,7 @@ test('module configuration history rejects every Mongoose mutation path', async 
     () => ModuleConfigurationModel.findOneAndDelete({}),
     () => ModuleConfigurationModel.insertMany([{}]),
     () => ModuleConfigurationModel.bulkWrite([{ deleteMany: { filter: {} } }]),
+    () => ModuleConfigurationModel.bulkSave([newConfiguration({ version: 2 })]),
   ];
   for (const attempt of attempts) {
     await assert.rejects(attempt(), AutomationWriteProtectionError);
@@ -224,6 +271,9 @@ function newRule(overrides: Record<string, unknown> = {}) {
   const definition = { kind: 'NOTIFY_ON_STATE', schemaVersion: 1, spec: { state: 'OPEN' } };
   return new AutomationRuleModel({
     vehicleId: id(),
+    moduleId: id(),
+    ruleFamilyId: id(),
+    definitionVersion: 1,
     definition,
     definitionHash: automationRuleHash(definition.kind, definition.schemaVersion, definition.spec),
     createdByUserId: id(),
@@ -233,6 +283,9 @@ function newRule(overrides: Record<string, unknown> = {}) {
 
 test('automation rules enforce definitions, hashes, statuses and archive audit', async () => {
   await newRule().validate();
+  await invalid(newRule({ moduleId: null }), /moduleId|required/i);
+  await invalid(newRule({ ruleFamilyId: null }), /ruleFamilyId/i);
+  await invalid(newRule({ definitionVersion: 0 }), /definitionVersion/i);
   await invalid(newRule({ definitionHash: `sha256:${'1'.repeat(64)}` }), /does not match/);
   await invalid(newRule({ definition: { kind: 'bad kind', schemaVersion: 1, spec: {} } }), /kind/);
   await invalid(newRule({ status: 'ACTIVE' }), /status/);
@@ -259,6 +312,8 @@ test('automation rules enforce definitions, hashes, statuses and archive audit',
   }
 });
 
+const FINGERPRINT = `sha256:${'a'.repeat(64)}`;
+
 function newReportedState(overrides: Record<string, unknown> = {}) {
   const deviceId = id();
   return new ReportedStateModel({
@@ -271,10 +326,18 @@ function newReportedState(overrides: Record<string, unknown> = {}) {
     observedAt: new Date(),
     observationTimeTrust: 'TRUSTED',
     receivedAt: new Date(),
-    emitter: { type: 'DEVICE', deviceId, credentialId: id(), keyId: 'key-1' },
+    schemaKind: 'SUNROOF_STATE',
+    schemaVersion: 1,
+    emitter: {
+      type: 'DEVICE',
+      deviceId,
+      credentialId: id(),
+      credentialFingerprint: FINGERPRINT,
+    },
     transport: { channel: 'PHONE_RELAY_BLE', relayUserId: id() },
     reportId: 'report-1',
     bootId: 'boot-a1',
+    bootCounter: 1,
     sequence: 0,
     ...overrides,
   });
@@ -307,10 +370,25 @@ test('reported state separates quality, source, time trust, emitter and transpor
   await invalid(newReportedState({ observationTimeTrust: 'UNAVAILABLE' }), /observedAt/);
   await invalid(
     newReportedState({
-      emitter: { type: 'DEVICE', deviceId: id(), credentialId: null, keyId: null },
+      emitter: {
+        type: 'DEVICE',
+        deviceId: id(),
+        credentialId: id(),
+        credentialFingerprint: FINGERPRINT,
+      },
     }),
     /module device/,
   );
+  await invalid(
+    newReportedState({
+      emitter: { type: 'DEVICE', deviceId: id(), credentialId: null, credentialFingerprint: null },
+    }),
+    /emitter|credential/i,
+  );
+  await invalid(newReportedState({ schemaKind: 'sunroof' }), /schemaKind/);
+  await invalid(newReportedState({ schemaVersion: 0 }), /schemaVersion/);
+  await invalid(newReportedState({ bootCounter: 0 }), /bootCounter/);
+  await invalid(newReportedState({ commandId: 'NONE' }), /commandId/);
   await invalid(
     newReportedState({ transport: { channel: 'CLOUD', relayUserId: id() } }),
     /channel|Transport/,
@@ -337,9 +415,15 @@ test('reported state separates quality, source, time trust, emitter and transpor
   }
 });
 
-test('valid reported states cannot be created through any Mongoose save path in TKT-018', async () => {
+test('valid reported states are created only by the branded ingestion save inside a transaction', async () => {
   await newReportedState().validate();
   await assert.rejects(newReportedState().save(), AutomationWriteProtectionError);
+  const branded = newReportedState();
+  authorizeReportedStateIngestionWrite(branded);
+  assert.equal(isAuthorizedReportedStateIngestionWrite(branded), true);
+  // Even branded, a save outside a session (and thus outside the retirement barrier) is refused.
+  await assert.rejects(branded.save(), AutomationWriteProtectionError);
+  assert.equal(isAuthorizedReportedStateIngestionWrite(newReportedState()), false);
   await assert.rejects(
     newReportedState().save({ validateBeforeSave: false }),
     AutomationWriteProtectionError,
@@ -348,6 +432,50 @@ test('valid reported states cannot be created through any Mongoose save path in 
     ReportedStateModel.insertOne(newReportedState().toObject()),
     AutomationWriteProtectionError,
   );
+});
+
+test('production never persists MEASURED observations or a TRUSTED observation time, whatever the catalog says', async () => {
+  const previous = process.env.NODE_ENV;
+  try {
+    // Outside production the model admits them (the catalog is the first line of defense).
+    delete process.env.NODE_ENV;
+    await newReportedState().validate();
+    process.env.NODE_ENV = 'production';
+    const blocked = /blocked in production/;
+    await invalid(newReportedState(), blocked);
+    await invalid(
+      newReportedState({
+        quality: 'ESTIMATED',
+        observationSource: 'DEVICE_INFERENCE',
+        observationTimeTrust: 'TRUSTED',
+      }),
+      blocked,
+    );
+    await invalid(
+      newReportedState({
+        quality: 'MEASURED',
+        observationSource: 'DEVICE_SENSOR',
+        observationTimeTrust: 'UNTRUSTED',
+      }),
+      blocked,
+    );
+    // The approved shapes keep validating.
+    await newReportedState({
+      quality: 'ESTIMATED',
+      observationSource: 'DEVICE_INFERENCE',
+      observationTimeTrust: 'UNTRUSTED',
+    }).validate();
+    await newReportedState({
+      quality: 'UNKNOWN',
+      value: null,
+      observationSource: 'NONE',
+      observedAt: null,
+      observationTimeTrust: 'UNAVAILABLE',
+    }).validate();
+  } finally {
+    if (previous === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previous;
+  }
 });
 
 test('stale is never a persisted reported state field', () => {

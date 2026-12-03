@@ -520,6 +520,13 @@ export interface AuthorizationPersistence {
     now: Date,
     session: ClientSession | undefined,
   ): Promise<Types.ObjectId | null>;
+  findEffectiveModuleGrantResourceIds(
+    key: GrantBindingKey,
+    request: EffectiveGrantRequest,
+    resourceIds: readonly Types.ObjectId[],
+    now: Date,
+    session: ClientSession | undefined,
+  ): Promise<Types.ObjectId[]>;
   findEffectiveGrantKeys(
     keys: readonly GrantBindingKey[],
     request: EffectiveGrantRequest,
@@ -609,6 +616,23 @@ export const mongoAuthorizationPersistence: AuthorizationPersistence = {
         .lean()) as { _id: Types.ObjectId } | null;
       return grant?._id ?? null;
     }),
+  findEffectiveModuleGrantResourceIds: (key, request, resourceIds, now, session) =>
+    guardedRead(session, async () =>
+      (
+        (await AccessGrantModel.find(
+          {
+            vehicleId: key.vehicleId,
+            membershipId: key.membershipId,
+            ...activeAccessGrantCriteria(request, now),
+            scopeType: 'MODULE',
+            scopeResourceId: { $in: [...resourceIds] },
+          },
+          { scopeResourceId: 1 },
+        )
+          .session(session ?? null)
+          .lean()) as Array<{ scopeResourceId: Types.ObjectId }>
+      ).map((grant) => grant.scopeResourceId),
+    ),
   findEffectiveGrantKeys: (keys, request, now, session) =>
     guardedRead(
       session,
@@ -635,6 +659,19 @@ export interface VehicleAccessCandidate {
   membership: MembershipRecord;
 }
 
+export interface ModulePermissionBatchItem {
+  readonly moduleId: Types.ObjectId;
+  readonly binding: VerifiedExternalResourceBinding;
+}
+
+export interface ModulePermissionBatchInput {
+  readonly actorUserId: Types.ObjectId;
+  readonly vehicleId: Types.ObjectId;
+  readonly channel: 'ONLINE';
+  readonly permission: 'module:read' | 'module:configure';
+  readonly items: readonly ModulePermissionBatchItem[];
+}
+
 export interface VerifiedVehicleLoadOptions {
   status?: VehicleStatus;
   session?: ClientSession;
@@ -656,6 +693,11 @@ export interface ResourceAuthorizationService {
     permissions: readonly KnownVehiclePermission[],
     options?: AuthorizationOptions,
   ): Promise<AuthorizationDecision>;
+  /** One subject resolution and at most one MODULE AccessGrant query for the whole batch. */
+  evaluateModulePermissionsBatch(
+    input: ModulePermissionBatchInput,
+    options?: AuthorizationOptions,
+  ): Promise<AuthorizationDecision[]>;
   hasPermission(context: AuthorizationContext, options?: AuthorizationOptions): Promise<boolean>;
   /**
    * Returns the ALLOW decision or throws: VALIDATION_ERROR for an invalid context, FORBIDDEN when
@@ -897,6 +939,91 @@ export function createResourceAuthorizationService(
     return evaluateAnyOf(context, [context.permission], options);
   }
 
+  async function evaluateModulePermissionsBatch(
+    input: ModulePermissionBatchInput,
+    options: AuthorizationOptions = {},
+  ): Promise<AuthorizationDecision[]> {
+    const evaluatedAt = captureEvaluationTime(options.clock);
+    const invalid = validateAuthorizationTarget(
+      {
+        actorUserId: input.actorUserId,
+        vehicleId: input.vehicleId,
+        channel: input.channel,
+        resource: { type: 'MODULE', resourceId: input.items[0]?.moduleId as Types.ObjectId },
+      },
+      [input.permission],
+    );
+    if (invalid || input.items.length === 0) {
+      return input.items.map(() => deny(invalid ?? 'INVALID_CONTEXT', evaluatedAt));
+    }
+
+    const bindingIsValid = input.items.map((item) =>
+      verifyExternalResourceBinding(input.vehicleId, {
+        type: 'MODULE',
+        resourceId: item.moduleId,
+        binding: item.binding,
+      }),
+    );
+    const resolution = await resolveSubject(input.vehicleId, input.actorUserId, options);
+    if (!resolution.resolved) {
+      return input.items.map(() => deny(resolution.reason, evaluatedAt, resolution.category));
+    }
+
+    const { subject } = resolution;
+    const decisions: Array<AuthorizationDecision | undefined> = new Array(input.items.length);
+    const pending: Array<{ index: number; moduleId: Types.ObjectId }> = [];
+    for (const [index, item] of input.items.entries()) {
+      if (!bindingIsValid[index]) {
+        decisions[index] = deny('UNVERIFIED_EXTERNAL_RESOURCE', evaluatedAt);
+        continue;
+      }
+      const membershipDecision = decideMembershipPermission(subject, {
+        permission: input.permission,
+        resourceType: 'MODULE',
+        channel: input.channel,
+      });
+      if (membershipDecision.kind === 'ALLOWED') {
+        decisions[index] = allow(
+          membershipDecision.source,
+          subject.membership._id,
+          null,
+          evaluatedAt,
+        );
+      } else if (membershipDecision.kind === 'DENIED') {
+        decisions[index] = deny(membershipDecision.reason, evaluatedAt);
+      } else {
+        pending.push({ index, moduleId: item.moduleId });
+      }
+    }
+
+    let grantedIds = new Set<string>();
+    if (pending.length > 0) {
+      const resourceIds = pending.map(({ moduleId }) => moduleId);
+      grantedIds = new Set(
+        (
+          await persistence.findEffectiveModuleGrantResourceIds(
+            { vehicleId: subject.vehicle._id, membershipId: subject.membership._id },
+            {
+              subjectUserId: input.actorUserId,
+              resource: { type: 'MODULE', resourceId: resourceIds[0]! },
+              channel: input.channel,
+              permissions: [input.permission],
+            },
+            resourceIds,
+            evaluatedAt,
+            options.session,
+          )
+        ).map(String),
+      );
+    }
+    for (const { index, moduleId } of pending) {
+      decisions[index] = grantedIds.has(String(moduleId))
+        ? allow('ACCESS_GRANT', subject.membership._id, null, evaluatedAt)
+        : deny('PERMISSION_NOT_GRANTED', evaluatedAt);
+    }
+    return decisions as AuthorizationDecision[];
+  }
+
   async function filterReadableCandidates(
     actorUserId: Types.ObjectId,
     candidates: readonly VehicleAccessCandidate[],
@@ -990,6 +1117,7 @@ export function createResourceAuthorizationService(
   return {
     evaluate,
     evaluateAnyOf,
+    evaluateModulePermissionsBatch,
     async hasPermission(context, options) {
       return (await evaluate(context, options)).allowed;
     },

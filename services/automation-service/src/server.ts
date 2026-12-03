@@ -1,20 +1,27 @@
 import mongoose from 'mongoose';
 import { ZodError } from 'zod';
 import { createApp } from './app.js';
-import { describeEnvIssues, loadEnv } from './config/env.js';
+import { describeEnvIssues, loadEnv, parseInternalKeyring } from './config/env.js';
 import {
   assertAutomationDatabaseReady,
   assertAutomationFoundationMigrationRecorded,
+  assertAutomationHttpMigrationRecorded,
   assertCriticalAutomationIndexes,
   assertWritableReplicaSetPrimary,
   ensureDevelopmentDatabaseSchema,
 } from './database/bootstrap.js';
 import { closeDatabase, connectDatabase } from './database/connection.js';
-import { recordAutomationMigrationIfNothingToMigrate } from './database/migration.js';
+import {
+  applyAutomationHttpMigration,
+  recordAutomationMigrationIfNothingToMigrate,
+} from './database/migration.js';
+import { MongoNonceStore, createNonceIndexes } from '@pichu/internal-auth-adapters/mongodb';
+import { readTlsServerOptions } from '@pichu/internal-auth-adapters/tls';
 
 function loadStartupConfiguration() {
   try {
-    return loadEnv();
+    const env = loadEnv();
+    return { env, keyring: parseInternalKeyring(env) };
   } catch (error) {
     const issues = error instanceof ZodError ? describeEnvIssues(error) : [];
     console.error('Invalid service configuration', { issues });
@@ -23,13 +30,41 @@ function loadStartupConfiguration() {
   }
 }
 
-const env = loadStartupConfiguration();
+const startup = loadStartupConfiguration();
 
-if (!env) {
+if (!startup) {
   process.exit(1);
 }
 
-const app = createApp({ readinessCheck: () => assertAutomationDatabaseReady(mongoose) });
+const { env, keyring } = startup;
+const nonces = new MongoNonceStore(() => {
+  if (!mongoose.connection.db) throw new Error('Automation database is not connected');
+  return mongoose.connection.db;
+});
+const app = createApp({
+  ...(env.TLS_CERT_PATH && env.TLS_KEY_PATH && env.TLS_CA_PATH
+    ? {
+        https: readTlsServerOptions({
+          certPath: env.TLS_CERT_PATH,
+          keyPath: env.TLS_KEY_PATH,
+          caPath: env.TLS_CA_PATH,
+        }),
+      }
+    : {}),
+  internalAuth: {
+    environment: env.INTERNAL_AUTH_ENVIRONMENT,
+    keyring,
+    nonces,
+    bodyLimit: env.INTERNAL_AUTH_BODY_LIMIT,
+  },
+  runtimeConfig: {
+    vehicleServiceUrl: env.VEHICLE_SERVICE_URL,
+    deviceServiceUrl: env.DEVICE_SERVICE_URL,
+    tlsCaPath: env.AUTOMATION_INTERNAL_TLS_CA_PATH,
+    outboundKeyring: keyring,
+  },
+  readinessCheck: () => assertAutomationDatabaseReady(mongoose),
+});
 
 function sanitizedErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : 'Unknown startup error';
@@ -88,12 +123,17 @@ try {
         'Existing automation data requires the explicit TKT-018 migration; readiness stays unready',
       );
     }
+    await applyAutomationHttpMigration(db);
     app.log.info({ phase: 'database-schema', status: 'ready' }, 'Startup phase completed');
   }
 
   app.log.info({ phase: 'critical-indexes', status: 'verifying' }, 'Startup phase started');
   await assertCriticalAutomationIndexes(db);
-  if (env.NODE_ENV === 'production') await assertAutomationFoundationMigrationRecorded(db);
+  await createNonceIndexes(db);
+  if (env.NODE_ENV === 'production') {
+    await assertAutomationFoundationMigrationRecorded(db);
+    await assertAutomationHttpMigrationRecorded(db);
+  }
   app.log.info({ phase: 'critical-indexes', status: 'ready' }, 'Startup phase completed');
 
   app.log.info({ phase: 'http-server', status: 'starting' }, 'Startup phase started');
@@ -110,7 +150,7 @@ try {
       `Host: ${env.HOST}`,
       `Port: ${env.PORT}`,
       'Database: MongoDB connected',
-      `Swagger UI: http://${env.HOST}:${env.PORT}/docs`,
+      `Swagger UI: ${env.TLS_CERT_PATH ? 'https' : 'http'}://${env.HOST}:${env.PORT}/docs`,
       '========================================',
     ].join('\n'),
   );

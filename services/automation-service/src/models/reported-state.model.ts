@@ -1,34 +1,48 @@
 import mongoose, { Schema, type InferSchemaType, type Model } from 'mongoose';
 import { canonicalJsonByteLength, isPlainObject } from '../domain/canonical-json.js';
 import {
+  CREDENTIAL_FINGERPRINT_PATTERN,
   OBSERVATION_SOURCES,
   OBSERVATION_TIME_TRUST,
   OPAQUE_IDENTIFIER_PATTERN,
   REPORT_EMITTER_TYPES,
   REPORT_TRANSPORT_CHANNELS,
   REPORTED_STATE_QUALITIES,
+  REPORTED_STATE_SCHEMA_KIND_PATTERN,
   REPORTED_STATE_VALUE_MAX_BYTES,
 } from './automation-constants.js';
+import { isAuthorizedReportedStateIngestionWrite } from './reported-state-write-authority.js';
 import {
+  assertCompareAndSwapFilter,
+  assertGuardableUpdate,
   AutomationWriteProtectionError,
+  exactRevisionedSet,
   isNonNegativeSafeInteger,
   isObjectId,
   isPositiveSafeInteger,
   isValidDate,
+  type GuardedUpdateQuery,
 } from './write-guards.js';
 
-/** Who signed the report. Credential identity is null until a verified report protocol exists. */
+/** Who signed the report, as verified by Device when the report was accepted. */
 const emitterSchema = new Schema(
   {
     type: { type: String, enum: REPORT_EMITTER_TYPES, required: true },
     deviceId: { type: Schema.Types.ObjectId, required: true },
-    credentialId: { type: Schema.Types.ObjectId, default: null },
-    keyId: { type: String, default: null },
+    credentialId: { type: Schema.Types.ObjectId, required: true },
+    credentialFingerprint: {
+      type: String,
+      required: true,
+      match: CREDENTIAL_FINGERPRINT_PATTERN,
+    },
   },
   { _id: false },
 );
 
-/** How the report travelled. The relaying phone is never the source of the observation. */
+/**
+ * How the report travelled. The relaying phone is never the source of the observation; the relaying
+ * user is kept for audit only and is never part of the public projection.
+ */
 const transportSchema = new Schema(
   {
     channel: { type: String, enum: REPORT_TRANSPORT_CHANNELS, required: true },
@@ -46,6 +60,8 @@ const reportedStateSchema = new Schema(
     moduleId: { type: Schema.Types.ObjectId, required: true, immutable: true },
     vehicleId: { type: Schema.Types.ObjectId, required: true, immutable: true },
     deviceId: { type: Schema.Types.ObjectId, required: true, immutable: true },
+    schemaKind: { type: String, required: true, match: REPORTED_STATE_SCHEMA_KIND_PATTERN },
+    schemaVersion: { type: Number, required: true },
     quality: { type: String, enum: REPORTED_STATE_QUALITIES, required: true },
     /** Observed value; null when the device reports that it does not know. */
     value: { type: Schema.Types.Mixed, default: null },
@@ -58,6 +74,8 @@ const reportedStateSchema = new Schema(
     reportId: { type: String, required: true, match: OPAQUE_IDENTIFIER_PATTERN },
     /** Opaque boot identifier: compared only for equality, never ordered. */
     bootId: { type: String, required: true, match: OPAQUE_IDENTIFIER_PATTERN },
+    /** Reports are ordered by (bootCounter, sequence), never by time. */
+    bootCounter: { type: Number, required: true },
     sequence: { type: Number, required: true },
     commandId: { type: String, default: null },
     appliedConfigurationVersion: { type: Number, default: null },
@@ -72,16 +90,24 @@ reportedStateSchema.index({ deviceId: 1 }, { name: 'reported_state_device_idx' }
 
 interface ReportedStateSnapshot {
   deviceId?: unknown;
+  schemaKind?: unknown;
+  schemaVersion?: unknown;
   quality?: unknown;
   value?: unknown;
   observationSource?: unknown;
   observedAt?: unknown;
   observationTimeTrust?: unknown;
   receivedAt?: unknown;
-  emitter?: { type?: unknown; deviceId?: unknown; credentialId?: unknown; keyId?: unknown } | null;
+  emitter?: {
+    type?: unknown;
+    deviceId?: unknown;
+    credentialId?: unknown;
+    credentialFingerprint?: unknown;
+  } | null;
   transport?: { channel?: unknown; relayUserId?: unknown } | null;
   reportId?: unknown;
   bootId?: unknown;
+  bootCounter?: unknown;
   sequence?: unknown;
   commandId?: unknown;
   appliedConfigurationVersion?: unknown;
@@ -99,6 +125,13 @@ function sameObjectId(left: unknown, right: unknown): boolean {
 }
 
 export function reportedStateInvariantIssue(state: ReportedStateSnapshot): string | null {
+  if (
+    typeof state.schemaKind !== 'string' ||
+    !REPORTED_STATE_SCHEMA_KIND_PATTERN.test(state.schemaKind) ||
+    !isPositiveSafeInteger(state.schemaVersion)
+  ) {
+    return 'schemaKind and schemaVersion must identify a state schema';
+  }
   const quality = state.quality;
   if (quality !== 'MEASURED' && quality !== 'ESTIMATED' && quality !== 'UNKNOWN') {
     return 'Unknown report quality';
@@ -122,6 +155,11 @@ export function reportedStateInvariantIssue(state: ReportedStateSnapshot): strin
   if (!(OBSERVATION_TIME_TRUST as readonly unknown[]).includes(trust)) {
     return 'Unknown observation time trust';
   }
+  // Defense in depth behind the closed catalog: MEASURED observations and a TRUSTED device clock
+  // need a hardware-attested firmware that does not exist yet, so production never persists them.
+  if (process.env.NODE_ENV === 'production' && (quality === 'MEASURED' || trust === 'TRUSTED')) {
+    return 'MEASURED reports and TRUSTED observation time are blocked in production';
+  }
   if (
     state.observedAt === null
       ? trust !== 'UNAVAILABLE'
@@ -134,14 +172,12 @@ export function reportedStateInvariantIssue(state: ReportedStateSnapshot): strin
   if (!emitter || emitter.type !== 'DEVICE' || !sameObjectId(emitter.deviceId, state.deviceId)) {
     return 'The emitter must be the module device';
   }
-  if (emitter.credentialId !== null && !isObjectId(emitter.credentialId)) {
-    return 'Invalid emitter credential';
-  }
+  if (!isObjectId(emitter.credentialId)) return 'Invalid emitter credential';
   if (
-    emitter.keyId !== null &&
-    (typeof emitter.keyId !== 'string' || !OPAQUE_IDENTIFIER_PATTERN.test(emitter.keyId))
+    typeof emitter.credentialFingerprint !== 'string' ||
+    !CREDENTIAL_FINGERPRINT_PATTERN.test(emitter.credentialFingerprint)
   ) {
-    return 'Invalid emitter key identifier';
+    return 'Invalid emitter credential fingerprint';
   }
   const transport = state.transport;
   if (
@@ -158,10 +194,13 @@ export function reportedStateInvariantIssue(state: ReportedStateSnapshot): strin
   }
   if (
     state.commandId !== null &&
-    (typeof state.commandId !== 'string' || !OPAQUE_IDENTIFIER_PATTERN.test(state.commandId))
+    (typeof state.commandId !== 'string' ||
+      state.commandId === 'NONE' ||
+      !OPAQUE_IDENTIFIER_PATTERN.test(state.commandId))
   ) {
     return 'commandId must be null or an opaque identifier';
   }
+  if (!isPositiveSafeInteger(state.bootCounter)) return 'bootCounter must be a positive integer';
   if (!isNonNegativeSafeInteger(state.sequence)) return 'sequence must be a non-negative integer';
   if (
     state.appliedConfigurationVersion !== null &&
@@ -179,25 +218,101 @@ reportedStateSchema.pre('validate', function validateReportedStateInvariants() {
 });
 
 /**
- * TKT-018 defines the shape only; every Mongoose write path is rejected, including creation, even
- * inside a transaction and with `validateBeforeSave: false`. Ingestion (TKT-021) must check module,
- * vehicle and device coherence and serialize each accepted report against module retirement
- * through a transactional barrier on the module (a revision CAS or equivalent write); a read-only
- * status check is not enough under snapshot isolation.
+ * Reported states are written only by the ingestion service (TKT-021), which brands the single
+ * document it creates (first accepted report of a module) and the single compare-and-swap update
+ * of the projection. The invariants run here as well, so `validateBeforeSave: false` cannot bypass
+ * them. Creation must also run inside a transaction session, because ingestion serializes every
+ * accepted report against module retirement through a module revision CAS in that same
+ * transaction; a read-only status check is not enough under snapshot isolation.
  */
 reportedStateSchema.pre('save', function guardReportedStateSave() {
-  throw new AutomationWriteProtectionError(
-    'Reported states cannot be created or modified through Mongoose in TKT-018',
-  );
+  if (!this.isNew) {
+    if (this.modifiedPaths().length > 0) {
+      throw new AutomationWriteProtectionError(
+        'Persisted reported states change only through the ingestion compare-and-swap update',
+      );
+    }
+    return;
+  }
+  if (!isAuthorizedReportedStateIngestionWrite(this) || !this.$session()) {
+    throw new AutomationWriteProtectionError(
+      'Reported states are created only by the ingestion service inside its transaction',
+    );
+  }
+  const issue = reportedStateInvariantIssue(this);
+  if (issue) throw new AutomationWriteProtectionError(issue);
+  if (this.revision !== 0) {
+    throw new AutomationWriteProtectionError('New reported states must start at revision 0');
+  }
+});
+
+/** Everything an accepted newer report replaces; ids stay immutable. */
+export const REPORTED_STATE_PROJECTION_PATHS = [
+  'schemaKind',
+  'schemaVersion',
+  'quality',
+  'value',
+  'observationSource',
+  'observedAt',
+  'observationTimeTrust',
+  'receivedAt',
+  'emitter',
+  'transport',
+  'reportId',
+  'bootId',
+  'bootCounter',
+  'sequence',
+  'commandId',
+  'appliedConfigurationVersion',
+] as const;
+
+/**
+ * Update guard. The only accepted shape is the branded ingestion CAS: `$set` of exactly the
+ * projection paths plus `$inc: { revision: 1 }`, selected by `_id`, `moduleId`, `vehicleId`,
+ * `deviceId` and the exact `revision` the caller observed, and forward-only in the report order.
+ * Upserts, pipelines, replacements and bulk writes are rejected.
+ */
+function guardReportedStateUpdate(query: GuardedUpdateQuery): void {
+  if (!isAuthorizedReportedStateIngestionWrite(query)) {
+    throw new AutomationWriteProtectionError(
+      'Reported states are updated only by the ingestion compare-and-swap',
+    );
+  }
+  const update = assertGuardableUpdate(query, 'reported state');
+  assertCompareAndSwapFilter(query, 'Reported state');
+  const filter = query.getFilter();
+  if (
+    !isObjectId(filter.moduleId) ||
+    !isObjectId(filter.vehicleId) ||
+    !isObjectId(filter.deviceId)
+  ) {
+    throw new AutomationWriteProtectionError(
+      'Reported state updates must pin the module, vehicle and device',
+    );
+  }
+  const set = exactRevisionedSet(update, REPORTED_STATE_PROJECTION_PATHS);
+  if (!set || !isPlainObject(set)) {
+    throw new AutomationWriteProtectionError('Unsupported reported state update');
+  }
+  const issue = reportedStateInvariantIssue({
+    ...(set as ReportedStateSnapshot),
+    deviceId: filter.deviceId,
+    revision: (filter.revision as number) + 1,
+  });
+  if (issue) throw new AutomationWriteProtectionError(issue);
+}
+
+reportedStateSchema.pre(['updateOne', 'findOneAndUpdate'], function guardSingleUpdate() {
+  guardReportedStateUpdate(this);
 });
 
 function rejectReportedStateWrite(): never {
   throw new AutomationWriteProtectionError(
-    'Reported states cannot be updated, replaced or bulk-written in TKT-018',
+    'Reported states cannot be bulk-updated, replaced or bulk-written',
   );
 }
 
-reportedStateSchema.pre(['updateOne', 'findOneAndUpdate', 'updateMany'], rejectReportedStateWrite);
+reportedStateSchema.pre('updateMany', rejectReportedStateWrite);
 reportedStateSchema.pre(['replaceOne', 'findOneAndReplace'], rejectReportedStateWrite);
 reportedStateSchema.pre('bulkWrite', rejectReportedStateWrite);
 reportedStateSchema.pre('insertMany', rejectReportedStateWrite);

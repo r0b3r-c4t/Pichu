@@ -7,22 +7,34 @@ import mongoose, { Types } from 'mongoose';
 import { createApp } from '../../src/app.js';
 import { loadEnv } from '../../src/config/env.js';
 import {
+  applyAutomationRuleMigration,
+  postflightAutomationRuleMigration,
+  preflightAutomationRuleMigration,
+} from '../../src/database/automation-rule-migration.js';
+import {
+  applyAutomationReportedStateMigration,
+  postflightAutomationReportedStateMigration,
+  preflightAutomationReportedStateMigration,
+} from '../../src/database/reported-state-migration.js';
+import {
   assertAutomationDatabaseReady,
   AUTOMATION_DOMAIN_MODELS,
   AUTOMATION_FOUNDATION_MIGRATION_ID,
   AUTOMATION_MIGRATION_COLLECTION,
+  AUTOMATION_RULES_MIGRATION_ID,
   AutomationSchemaNotReadyError,
   findCriticalAutomationIndexIssues,
 } from '../../src/database/bootstrap.js';
 import { closeDatabase, connectDatabase } from '../../src/database/connection.js';
 import {
   applyAutomationMigration,
+  applyAutomationHttpMigration,
   AutomationMigrationBlockedError,
   postflightAutomationMigration,
   preflightAutomationMigration,
 } from '../../src/database/migration.js';
 import { runInAutomationTransaction } from '../../src/database/transaction.js';
-import { moduleConfigurationHash } from '../../src/domain/catalogs.js';
+import { automationRuleHash, moduleConfigurationHash } from '../../src/domain/catalogs.js';
 import { assessReportedStateFreshness } from '../../src/domain/reported-state-freshness.js';
 import { AutomationRuleModel } from '../../src/models/automation-rule.model.js';
 import {
@@ -36,11 +48,15 @@ import {
   archiveAutomationRule,
   createDraftAutomationRule,
   disableAutomationRule,
+  enableAutomationRule,
   supersedeAutomationRule,
 } from '../../src/services/automation-rule.service.js';
 import { AutomationServiceError } from '../../src/services/automation-errors.js';
 import { appendModuleConfigurationVersion } from '../../src/services/module-configuration.service.js';
-import { retireVehicleModule } from '../../src/services/vehicle-module.service.js';
+import {
+  enableVehicleModule,
+  retireVehicleModule,
+} from '../../src/services/vehicle-module.service.js';
 import {
   TEST_CAPABILITY_KEY,
   TEST_CONFIGURATION_CATALOG,
@@ -88,7 +104,14 @@ async function clearDomainData(): Promise<void> {
 
 before(async () => {
   mongo = await startAutomationMongo({ replicaSet: true });
-  assert.equal(loadEnv({ NODE_ENV: 'test', DATABASE_URL: mongo.uri }).NODE_ENV, 'test');
+  assert.equal(
+    loadEnv({
+      NODE_ENV: 'test',
+      DATABASE_URL: mongo.uri,
+      INTERNAL_AUTH_KEYRING_JSON: '[]',
+    }).NODE_ENV,
+    'test',
+  );
   await connectDatabase(mongo.uri);
   const hello = await db().admin().command({ hello: 1 });
   assert.equal(typeof hello.setName, 'string');
@@ -118,7 +141,7 @@ test('fresh database is unready until the explicit migration applies; apply is i
   const preflight = await preflightAutomationMigration(db());
   assert.equal(preflight.canMigrateSafely, true);
   assert.equal(preflight.migrationRecorded, false);
-  assert.equal(preflight.missingIndexes.length, 11);
+  assert.equal(preflight.missingIndexes.length, 22);
   assert.equal(
     (await db().listCollections({}, { nameOnly: true }).toArray()).length,
     0,
@@ -146,6 +169,30 @@ test('fresh database is unready until the explicit migration applies; apply is i
     1,
     'marker is recorded once',
   );
+  await assert.rejects(assertAutomationDatabaseReady(), /HTTP migration has not been applied/);
+  assert.equal(await applyAutomationHttpMigration(db()), true);
+  assert.equal(await applyAutomationHttpMigration(db()), false);
+  await assert.rejects(assertAutomationDatabaseReady(), /rules migration has not been applied/);
+  assert.equal((await preflightAutomationRuleMigration(db())).canMigrateSafely, true);
+  assert.equal((await applyAutomationRuleMigration(db())).applied, true);
+  assert.equal((await applyAutomationRuleMigration(db())).applied, false);
+  assert.deepEqual(await postflightAutomationRuleMigration(db()), {
+    ready: true,
+    migrationRecorded: true,
+    issues: [],
+  });
+  await assert.rejects(
+    assertAutomationDatabaseReady(),
+    /reported state migration has not been applied/,
+  );
+  assert.equal((await preflightAutomationReportedStateMigration(db())).canMigrateSafely, true);
+  assert.equal((await applyAutomationReportedStateMigration(db())).applied, true);
+  assert.equal((await applyAutomationReportedStateMigration(db())).applied, false);
+  assert.deepEqual(await postflightAutomationReportedStateMigration(db()), {
+    ready: true,
+    migrationRecorded: true,
+    issues: [],
+  });
   await assertAutomationDatabaseReady();
 
   const app = createApp({ logger: false });
@@ -214,7 +261,9 @@ test('readiness rejects missing and altered indexes; migration never drops them'
 test('TTL indexes on durable collections are illegal', async () => {
   for (const collection of [
     'reported_states',
+    'automation_report_dedupe',
     'vehicle_modules',
+    'automation_concurrency_barriers',
     AUTOMATION_MIGRATION_COLLECTION,
   ]) {
     await db()
@@ -236,6 +285,92 @@ test('migration blocks on unverified pre-existing documents when no marker exist
   await assert.rejects(assertAutomationDatabaseReady(), /migration has not been applied/);
   await db().collection('automation_rules').deleteMany({});
   assert.equal((await applyAutomationMigration(db())).applied, true);
+  assert.equal(await applyAutomationHttpMigration(db()), true);
+  assert.equal((await applyAutomationRuleMigration(db())).applied, true);
+  assert.equal((await applyAutomationReportedStateMigration(db())).applied, true);
+  await assertAutomationDatabaseReady();
+});
+
+test('TKT-020 migration backfills rule families and definition versions', async () => {
+  const module = await createModule();
+  const actor = id();
+  const predecessorId = id();
+  const successorId = id();
+  const createdAt = new Date('2026-11-30T10:00:00.000Z');
+  const first = VALID_RULE_DEFINITION;
+  const second = {
+    ...VALID_RULE_DEFINITION,
+    spec: { state: 'CLOSED', channel: 'PUSH' },
+  };
+  for (const index of [
+    'automation_rule_current_family_unique',
+    'automation_rule_family_definition_version_unique',
+    'automation_rule_current_module_definition_unique',
+    'automation_rule_module_created_id_idx',
+  ]) {
+    await db().collection('automation_rules').dropIndex(index);
+  }
+  await db()
+    .collection('automation_rules')
+    .insertMany([
+      {
+        _id: predecessorId,
+        vehicleId: module.vehicleId,
+        moduleId: module._id,
+        definition: first,
+        definitionHash: automationRuleHash(first.kind, first.schemaVersion, first.spec),
+        supersedesRuleId: null,
+        status: 'ARCHIVED',
+        revision: 1,
+        createdByUserId: actor,
+        archivedAt: createdAt,
+        archivedByUserId: actor,
+        archiveReason: 'SUPERSEDED',
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        _id: successorId,
+        vehicleId: module.vehicleId,
+        moduleId: module._id,
+        definition: second,
+        definitionHash: automationRuleHash(second.kind, second.schemaVersion, second.spec),
+        supersedesRuleId: predecessorId,
+        status: 'DRAFT',
+        revision: 0,
+        createdByUserId: actor,
+        archivedAt: null,
+        archivedByUserId: null,
+        archiveReason: null,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]);
+  await db()
+    .collection(AUTOMATION_MIGRATION_COLLECTION)
+    .deleteOne({ _id: AUTOMATION_RULES_MIGRATION_ID } as never);
+  const preflight = await preflightAutomationRuleMigration(db());
+  assert.equal(preflight.canMigrateSafely, true);
+  assert.equal(preflight.backfills, 2);
+  assert.equal((await applyAutomationRuleMigration(db())).applied, true);
+  const migrated = await db()
+    .collection('automation_rules')
+    .find({})
+    .sort({ definitionVersion: 1 })
+    .toArray();
+  assert.deepEqual(
+    migrated.map((rule) => ({
+      family: String(rule.ruleFamilyId),
+      version: rule.definitionVersion,
+    })),
+    [
+      { family: String(predecessorId), version: 1 },
+      { family: String(predecessorId), version: 2 },
+    ],
+  );
+  const repeated = await applyAutomationRuleMigration(db());
+  assert.equal(repeated.applied, false);
+  assert.equal(repeated.report.backfills, 0);
   await assertAutomationDatabaseReady();
 });
 
@@ -293,11 +428,6 @@ test('no Mongoose path verifies capability, enables a module or sets applied sta
       }).save({ validateBeforeSave: false }),
     () =>
       VehicleModuleModel.updateOne(filter, { $set: { status: 'ENABLED' }, $inc: { revision: 1 } }),
-    () =>
-      VehicleModuleModel.updateOne(filter, {
-        $set: { status: 'DISABLED' },
-        $inc: { revision: 1 },
-      }),
     () =>
       VehicleModuleModel.findOneAndUpdate(filter, {
         $set: { capabilityVerification: verified },
@@ -362,14 +492,18 @@ test('no Mongoose path verifies capability, enables a module or sets applied sta
     async () => (await VehicleModuleModel.findById(module._id).orFail()).deleteOne(),
   ];
   for (const [index, attempt] of attempts.entries()) {
-    await assert.rejects(attempt(), (error: unknown) => {
-      assert.ok(
-        error instanceof AutomationWriteProtectionError ||
-          error instanceof mongoose.Error.ValidationError,
-        `attempt ${index} failed for the wrong reason: ${String(error)}`,
-      );
-      return true;
-    });
+    await assert.rejects(
+      attempt(),
+      (error: unknown) => {
+        assert.ok(
+          error instanceof AutomationWriteProtectionError ||
+            error instanceof mongoose.Error.ValidationError,
+          `attempt ${index} failed for the wrong reason: ${String(error)}`,
+        );
+        return true;
+      },
+      `write-protection attempt ${index} unexpectedly succeeded`,
+    );
   }
   assert.deepEqual(await rawModule(module._id), before, 'the persisted module never changed');
   assert.equal(await VehicleModuleModel.countDocuments({ status: 'ENABLED' }), 0);
@@ -423,15 +557,14 @@ test('retirement is terminal, audited and archives the module open rules atomica
   assert.equal(archived.archivedAt?.getTime(), now.getTime());
 
   const frozen = await rawModule(module._id);
-  await assert.rejects(
-    retireVehicleModule({
-      moduleId: module._id,
-      expectedRevision: 2,
-      actorUserId: actor,
-      reason: 'ADMINISTRATIVE',
-    }),
-    code('MODULE_RETIRED'),
-  );
+  const repeated = await retireVehicleModule({
+    moduleId: module._id,
+    expectedRevision: 2,
+    actorUserId: actor,
+    reason: 'ADMINISTRATIVE',
+  });
+  assert.equal(repeated.module.retirementReason, 'DEVICE_REPLACED');
+  assert.deepEqual(repeated.archivedRuleIds, []);
   const pointer = await VehicleModuleModel.updateOne(
     { _id: module._id, revision: 2 },
     {
@@ -478,7 +611,7 @@ test('retirement is terminal, audited and archives the module open rules atomica
   );
 });
 
-test('production catalogs are empty: no configuration or rule can be persisted by default', async () => {
+test('production catalog permits scheduled close rules but blocks execution', async () => {
   const module = await createModule();
   await assert.rejects(
     appendModuleConfigurationVersion({
@@ -488,8 +621,29 @@ test('production catalogs are empty: no configuration or rule can be persisted b
       parameters: VALID_PARAMETERS,
       actorUserId: id(),
     }),
-    code('UNSUPPORTED_CONFIGURATION_SCHEMA'),
+    code('INVALID_CONFIGURATION'),
   );
+  const approved = await appendModuleConfigurationVersion({
+    moduleId: module._id,
+    expectedRevision: 0,
+    schemaVersion: 1,
+    parameters: {},
+    actorUserId: id(),
+  });
+  assert.equal(approved.outcome, 'CREATED');
+  const secondary = await createModule({
+    deviceId: module.deviceId,
+    vehicleId: module.vehicleId,
+    capabilityKey: 'sunroof.secondary',
+  });
+  const secondaryApproved = await appendModuleConfigurationVersion({
+    moduleId: secondary._id,
+    expectedRevision: 0,
+    schemaVersion: 1,
+    parameters: {},
+    actorUserId: id(),
+  });
+  assert.equal(secondaryApproved.outcome, 'CREATED');
   await assert.rejects(
     createDraftAutomationRule({
       vehicleId: module.vehicleId,
@@ -498,6 +652,27 @@ test('production catalogs are empty: no configuration or rule can be persisted b
       actorUserId: id(),
     }),
     code('UNSUPPORTED_RULE_DEFINITION'),
+  );
+  const scheduled = await createDraftAutomationRule({
+    vehicleId: module.vehicleId,
+    moduleId: module._id,
+    definition: {
+      kind: 'SUNROOF_SCHEDULED_ACTION',
+      schemaVersion: 1,
+      spec: {
+        trigger: {
+          kind: 'DAILY_TIME',
+          localTime: '20:30',
+          timeZone: 'America/Mexico_City',
+        },
+        action: { kind: 'MODULE_ACTION', action: 'CLOSE' },
+      },
+    },
+    actorUserId: id(),
+  });
+  await assert.rejects(
+    enableAutomationRule({ ruleId: scheduled._id, expectedRevision: 0 }),
+    code('EXECUTION_UNAVAILABLE'),
   );
   await assert.rejects(
     ModuleConfigurationModel.create({
@@ -512,9 +687,67 @@ test('production catalogs are empty: no configuration or rule can be persisted b
     }),
     AutomationWriteProtectionError,
   );
-  assert.equal(await ModuleConfigurationModel.countDocuments({}), 0);
-  assert.equal(await AutomationRuleModel.countDocuments({}), 0);
-  assert.equal((await rawModule(module._id))?.revision, 0);
+  assert.equal(await ModuleConfigurationModel.countDocuments({}), 2);
+  assert.equal(await AutomationRuleModel.countDocuments({}), 1);
+  assert.equal((await rawModule(module._id))?.revision, 2);
+  assert.equal((await rawModule(secondary._id))?.revision, 1);
+});
+
+test('test-only catalog exercises the structural ODM enable path', async () => {
+  const module = await createModule();
+  const rule = await createDraftAutomationRule({
+    vehicleId: module.vehicleId,
+    moduleId: module._id,
+    definition: VALID_RULE_DEFINITION,
+    actorUserId: id(),
+    catalog: TEST_RULE_CATALOG,
+  });
+  const previous = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'test';
+  try {
+    const enabled = await enableAutomationRule({
+      ruleId: rule._id,
+      expectedRevision: 0,
+      catalog: TEST_RULE_CATALOG,
+    });
+    assert.equal(enabled.status, 'ENABLED');
+    const disabled = await disableAutomationRule({ ruleId: rule._id, expectedRevision: 1 });
+    assert.equal(disabled.status, 'DISABLED');
+  } finally {
+    if (previous === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previous;
+  }
+});
+
+test('rule creation enforces the per-module open-rule limit after the write barrier', async () => {
+  const module = await createModule();
+  for (let index = 0; index < 20; index += 1) {
+    await createDraftAutomationRule({
+      vehicleId: module.vehicleId,
+      moduleId: module._id,
+      definition: {
+        ...VALID_RULE_DEFINITION,
+        spec: { ...VALID_RULE_DEFINITION.spec, testCase: `limit-${index}` },
+      },
+      actorUserId: id(),
+      catalog: TEST_RULE_CATALOG,
+    });
+  }
+  await assert.rejects(
+    createDraftAutomationRule({
+      vehicleId: module.vehicleId,
+      moduleId: module._id,
+      definition: {
+        ...VALID_RULE_DEFINITION,
+        spec: { ...VALID_RULE_DEFINITION.spec, testCase: 'limit-overflow' },
+      },
+      actorUserId: id(),
+      catalog: TEST_RULE_CATALOG,
+    }),
+    code('LIMIT_EXCEEDED'),
+  );
+  assert.equal(await AutomationRuleModel.countDocuments({ moduleId: module._id }), 20);
+  assert.equal((await rawModule(module._id))?.revision, 20);
 });
 
 test('configuration versions append with a CAS pointer and stay immutable', async () => {
@@ -822,7 +1055,7 @@ test('retirement and rule archiving commit together or not at all', async () => 
   const final = await rawModule(module._id);
   const openRules = await AutomationRuleModel.countDocuments({
     moduleId: module._id,
-    status: { $in: ['DRAFT', 'DISABLED'] },
+    status: { $in: ['DRAFT', 'ENABLED', 'DISABLED'] },
   });
   if (final?.status === 'RETIRED') assert.equal(openRules, 0, 'no open rule on a retired module');
   else assert.equal(openRules, 2);
@@ -858,22 +1091,26 @@ test('concurrent writers with the same revision: exactly one wins, nothing parti
       moduleId: module._id,
       expectedRevision: 1,
       schemaVersion: 1,
-      parameters: VALID_PARAMETERS,
+      parameters: { ventPositionPercent: 0, closeOnRain: false },
       actorUserId: id(),
       catalog: TEST_CONFIGURATION_CATALOG,
     }),
   ]);
-  assert.equal(raced.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+  assert.equal(
+    raced.filter((outcome) => outcome.status === 'fulfilled').length,
+    1,
+    'retirement and a mutating configuration CAS cannot both commit',
+  );
   const final = await rawModule(module._id);
   const versions = await ModuleConfigurationModel.countDocuments({ moduleId: module._id });
-  if (final?.status === 'RETIRED') assert.equal(versions, 1);
-  else assert.equal(versions, 2);
+  assert.ok(final?.status === 'RETIRED' || final?.status === 'DRAFT');
+  assert.equal(versions, final?.status === 'RETIRED' ? 1 : 2);
   assert.equal(final?.revision, 2);
 
   const ruleModule = await createModule();
   const rule = await createDraftAutomationRule({
     vehicleId: ruleModule.vehicleId,
-    moduleId: null,
+    moduleId: ruleModule._id,
     definition: VALID_RULE_DEFINITION,
     actorUserId: id(),
     catalog: TEST_RULE_CATALOG,
@@ -884,6 +1121,44 @@ test('concurrent writers with the same revision: exactly one wins, nothing parti
   ]);
   assert.equal(disables.filter((outcome) => outcome.status === 'fulfilled').length, 1);
   assert.equal((await AutomationRuleModel.findById(rule._id).lean().orFail()).revision, 1);
+});
+
+test('retirement and enablement with the same revision cannot both commit', async () => {
+  const module = await createModule();
+  await appendModuleConfigurationVersion({
+    moduleId: module._id,
+    expectedRevision: 0,
+    schemaVersion: 1,
+    parameters: {},
+    actorUserId: id(),
+  });
+  const now = new Date();
+  const outcomes = await Promise.allSettled([
+    retireVehicleModule({
+      moduleId: module._id,
+      expectedRevision: 1,
+      actorUserId: id(),
+      reason: 'ADMINISTRATIVE',
+      now,
+    }),
+    enableVehicleModule({
+      moduleId: module._id,
+      expectedRevision: 1,
+      actorUserId: id(),
+      now,
+      evidence: {
+        capabilityVersion: 1,
+        firmwareVersion: '1.0.0',
+        verifiedAt: new Date(now.getTime() - 1_000),
+        expiresAt: new Date(now.getTime() + 60_000),
+        source: 'device-service',
+      },
+    }),
+  ]);
+  assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+  const stored = await VehicleModuleModel.findById(module._id).lean().orFail();
+  assert.ok(stored.status === 'RETIRED' || stored.status === 'ENABLED');
+  assert.equal(stored.revision, 2);
 });
 
 test('a failing transaction rolls back the configuration insert and the pointer move', async () => {
@@ -929,6 +1204,18 @@ test('rules: strict transitions, terminal archive and a single successor', async
   });
   assert.equal(rule.status, 'DRAFT');
   assert.equal(rule.revision, 0);
+  assert.equal(rule.definitionVersion, 1);
+  assert.ok(rule.ruleFamilyId);
+  const noChange = await supersedeAutomationRule({
+    ruleId: rule._id,
+    expectedRevision: 0,
+    definition: VALID_RULE_DEFINITION,
+    actorUserId: actor,
+    catalog: TEST_RULE_CATALOG,
+  });
+  assert.equal(noChange.outcome, 'NO_CHANGE');
+  assert.equal(await AutomationRuleModel.countDocuments({}), 1);
+  assert.equal((await AutomationRuleModel.findById(rule._id).lean().orFail()).revision, 0);
   await assert.rejects(
     createDraftAutomationRule({
       vehicleId: id(),
@@ -937,7 +1224,7 @@ test('rules: strict transitions, terminal archive and a single successor', async
       actorUserId: actor,
       catalog: TEST_RULE_CATALOG,
     }),
-    AutomationWriteProtectionError,
+    code('MODULE_NOT_FOUND'),
   );
 
   const disabled = await disableAutomationRule({ ruleId: rule._id, expectedRevision: 0 });
@@ -958,16 +1245,21 @@ test('rules: strict transitions, terminal archive and a single successor', async
     AutomationWriteProtectionError,
   );
 
-  const { predecessor, successor } = await supersedeAutomationRule({
+  const superseded = await supersedeAutomationRule({
     ruleId: rule._id,
     expectedRevision: 1,
     definition: { ...VALID_RULE_DEFINITION, spec: { state: 'CLOSED', channel: 'PUSH' } },
     actorUserId: actor,
     catalog: TEST_RULE_CATALOG,
   });
+  assert.equal(superseded.outcome, 'SUPERSEDED');
+  if (superseded.outcome !== 'SUPERSEDED') throw new Error('Expected supersession');
+  const { predecessor, successor } = superseded;
   assert.equal(predecessor.status, 'ARCHIVED');
   assert.equal(predecessor.archiveReason, 'SUPERSEDED');
   assert.ok(successor.supersedesRuleId?.equals(rule._id));
+  assert.ok(successor.ruleFamilyId.equals(rule.ruleFamilyId));
+  assert.equal(successor.definitionVersion, 2);
   assert.notEqual(successor.definitionHash, rule.definitionHash);
   assert.equal(
     (await AutomationRuleModel.findById(rule._id).lean().orFail()).definitionHash,
@@ -988,6 +1280,8 @@ test('rules: strict transitions, terminal archive and a single successor', async
   const rival = new AutomationRuleModel({
     vehicleId: module.vehicleId,
     moduleId: module._id,
+    ruleFamilyId: predecessor.ruleFamilyId,
+    definitionVersion: predecessor.definitionVersion + 1,
     definition: VALID_RULE_DEFINITION,
     definitionHash: rule.definitionHash,
     supersedesRuleId: rule._id,
@@ -1023,17 +1317,21 @@ test('supersession never crosses vehicles or modules and never forks', async () 
   const module = await createModule();
   const otherVehicleModule = await createModule();
   const actor = id();
-  const createRule = (moduleId: Types.ObjectId | null, vehicleId = module.vehicleId) =>
+  let testCase = 0;
+  const createRule = (moduleId: Types.ObjectId, vehicleId = module.vehicleId) =>
     createDraftAutomationRule({
       vehicleId,
       moduleId,
-      definition: VALID_RULE_DEFINITION,
+      definition: {
+        ...VALID_RULE_DEFINITION,
+        spec: { ...VALID_RULE_DEFINITION.spec, testCase: `rule-${(testCase += 1)}` },
+      },
       actorUserId: actor,
       catalog: TEST_RULE_CATALOG,
     });
   await assert.rejects(
     createRule(otherVehicleModule._id),
-    /current module of the same vehicle/,
+    code('MODULE_NOT_FOUND'),
     'a rule cannot link a module of another vehicle',
   );
 
@@ -1045,13 +1343,16 @@ test('supersession never crosses vehicles or modules and never forks', async () 
     actorUserId: actor,
   });
   const open = await createRule(module._id);
-  const { successor } = await supersedeAutomationRule({
+  const superseded = await supersedeAutomationRule({
     ruleId: predecessor._id,
     expectedRevision: 0,
     definition: { ...VALID_RULE_DEFINITION, spec: { state: 'CLOSED', channel: 'PUSH' } },
     actorUserId: actor,
     catalog: TEST_RULE_CATALOG,
   });
+  assert.equal(superseded.outcome, 'SUPERSEDED');
+  if (superseded.outcome !== 'SUPERSEDED') throw new Error('Expected supersession');
+  const { successor } = superseded;
   assert.ok(successor.moduleId?.equals(module._id));
   assert.ok(successor.vehicleId.equals(module.vehicleId));
 
@@ -1061,8 +1362,14 @@ test('supersession never crosses vehicles or modules and never forks', async () 
     const rule = new AutomationRuleModel({
       vehicleId: module.vehicleId,
       moduleId: module._id,
+      ruleFamilyId: predecessor.ruleFamilyId,
+      definitionVersion: predecessor.definitionVersion + 1,
       definition: VALID_RULE_DEFINITION,
-      definitionHash: predecessor.definitionHash,
+      definitionHash: automationRuleHash(
+        VALID_RULE_DEFINITION.kind,
+        VALID_RULE_DEFINITION.schemaVersion,
+        VALID_RULE_DEFINITION.spec,
+      ),
       createdByUserId: actor,
       ...overrides,
     });
@@ -1074,7 +1381,6 @@ test('supersession never crosses vehicles or modules and never forks', async () 
     { supersedesRuleId: open._id },
     { supersedesRuleId: id() },
     { supersedesRuleId: predecessor._id, moduleId: sibling._id },
-    { supersedesRuleId: predecessor._id, moduleId: null },
     {
       supersedesRuleId: predecessor._id,
       vehicleId: otherVehicleModule.vehicleId,
@@ -1093,7 +1399,10 @@ test('supersession never crosses vehicles or modules and never forks', async () 
       supersedeAutomationRule({
         ruleId: open._id,
         expectedRevision: 0,
-        definition: VALID_RULE_DEFINITION,
+        definition: {
+          ...VALID_RULE_DEFINITION,
+          spec: { state: 'CLOSED', channel: 'PUSH', testCase: 'fork-successor' },
+        },
         actorUserId: actor,
         catalog: TEST_RULE_CATALOG,
       }),
@@ -1124,28 +1433,31 @@ function reportedStateFor(module: {
     moduleId: module._id,
     vehicleId: module.vehicleId,
     deviceId: module.deviceId,
-    quality: 'MEASURED' as const,
-    value: { position: 'CLOSED' },
-    observationSource: 'DEVICE_SENSOR' as const,
+    schemaKind: 'SUNROOF_STATE',
+    schemaVersion: 1,
+    quality: 'ESTIMATED' as const,
+    value: { motion: 'STOPPED', position: 'UNKNOWN', faultCode: 'NONE' },
+    observationSource: 'DEVICE_INFERENCE' as const,
     observedAt: new Date(Date.now() - 1_000),
     observationTimeTrust: 'UNTRUSTED' as const,
     receivedAt: new Date(),
     emitter: {
       type: 'DEVICE' as const,
       deviceId: module.deviceId,
-      credentialId: null,
-      keyId: null,
+      credentialId: id(),
+      credentialFingerprint: `sha256:${'a'.repeat(64)}`,
     },
     transport: { channel: 'PHONE_RELAY_LOCAL_WIFI' as const, relayUserId: id() },
     reportId: 'r-1',
     bootId: 'b-7f3a',
+    bootCounter: 1,
     sequence: 12,
     commandId: null,
     appliedConfigurationVersion: null,
   };
 }
 
-test('reported state: no Mongoose creation path exists, in or out of a transaction', async () => {
+test('reported state: no unbranded Mongoose creation path exists, in or out of a transaction', async () => {
   const module = await createModule();
   const base = reportedStateFor(module);
   const byModule = { moduleId: module._id };
@@ -1181,7 +1493,7 @@ test('reported state: no Mongoose creation path exists, in or out of a transacti
   assert.equal((await rawModule(module._id))?.revision, 0);
 });
 
-test('reported state creation cannot race retirement in either order', async () => {
+test('unbranded reported state creation fails whatever the retirement order (ingestion races are in reported-state.integration)', async () => {
   const first = await createModule();
   await retireVehicleModule({
     moduleId: first._id,
@@ -1233,7 +1545,7 @@ test('reported state storage: unique per module, no mutation path, freshness on 
   const module = await createModule();
   const base = reportedStateFor(module);
   const states = db().collection('reported_states');
-  // Test-only seeding through the raw driver: no production write path exists in TKT-018.
+  // Test-only seeding through the raw driver: only the TKT-021 ingestion service writes through Mongoose.
   const inserted = await states.insertOne({
     ...base,
     createdAt: new Date(),
@@ -1301,7 +1613,12 @@ async function runMigrationCli(args: string[]): Promise<{ code: number | null; o
     ['--import', 'tsx', 'src/scripts/automation-foundation-migration.ts', ...args],
     {
       cwd: serviceRoot,
-      env: { ...process.env, NODE_ENV: 'test', DATABASE_URL: mongo.uri },
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DATABASE_URL: mongo.uri,
+        INTERNAL_AUTH_KEYRING_JSON: '[]',
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
@@ -1354,6 +1671,7 @@ test('the real server starts on the migrated replica set and never logs credenti
       HOST: '127.0.0.1',
       PORT: String(port),
       DATABASE_URL: mongo.uri,
+      INTERNAL_AUTH_KEYRING_JSON: '[]',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -1379,7 +1697,23 @@ test('the real server starts on the migrated replica set and never logs credenti
     const docs = (await (await fetch(`http://127.0.0.1:${port}/docs/json`)).json()) as {
       paths: Record<string, unknown>;
     };
-    assert.deepEqual(Object.keys(docs.paths).sort(), ['/health', '/health/ready']);
+    assert.deepEqual(Object.keys(docs.paths).sort(), [
+      '/health',
+      '/health/ready',
+      '/vehicles/{vehicleId}/modules',
+      '/vehicles/{vehicleId}/modules/{moduleId}',
+      '/vehicles/{vehicleId}/modules/{moduleId}/configurations',
+      '/vehicles/{vehicleId}/modules/{moduleId}/configurations/{version}',
+      '/vehicles/{vehicleId}/modules/{moduleId}/disable',
+      '/vehicles/{vehicleId}/modules/{moduleId}/enable',
+      '/vehicles/{vehicleId}/modules/{moduleId}/reported-state',
+      '/vehicles/{vehicleId}/modules/{moduleId}/rules',
+      '/vehicles/{vehicleId}/modules/{moduleId}/rules/families/{ruleFamilyId}/history',
+      '/vehicles/{vehicleId}/modules/{moduleId}/rules/{ruleId}',
+      '/vehicles/{vehicleId}/modules/{moduleId}/rules/{ruleId}/disable',
+      '/vehicles/{vehicleId}/modules/{moduleId}/rules/{ruleId}/enable',
+      '/vehicles/{vehicleId}/modules/{moduleId}/rules/{ruleId}/supersede',
+    ]);
   } finally {
     child.kill();
     await exited;

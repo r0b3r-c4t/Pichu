@@ -45,6 +45,7 @@ function key(sender: KeyEntry['sender'], audience: KeyEntry['audience'], fill: n
 const keys = [
   key('api-gateway', 'vehicle-service', 31),
   key('api-gateway', 'device-service', 32),
+  key('api-gateway', 'automation-service', 36),
   key('vehicle-service', 'identity-service', 33),
   key('vehicle-service', 'device-service', 34),
   key('device-service', 'identity-service', 35),
@@ -215,6 +216,7 @@ async function main() {
   const ext = `${dir}\\server.ext`;
   let mongoClient: mongoose.mongo.MongoClient | undefined;
   let authenticatedMongo: Awaited<ReturnType<typeof startAuthenticatedMongo>> | undefined;
+  let automationReady: import('node:https').Server | undefined;
   const children: ChildProcess[] = [];
   try {
     await run(openssl, [
@@ -301,8 +303,30 @@ async function main() {
       identity: await freePort(),
       vehicle: await freePort(),
       device: await freePort(),
+      automation: await freePort(),
       gateway: await freePort(),
     };
+    const { readFileSync } = await import('node:fs');
+    const { createServer: createHttpsServer } = await import('node:https');
+    automationReady = createHttpsServer(
+      {
+        key: readFileSync(certKey),
+        cert: readFileSync(cert),
+        ca: readFileSync(caCert),
+      },
+      (req, res) => {
+        const pathName = req.url?.split('?')[0] ?? '';
+        if (pathName === '/health' || pathName === '/health/ready') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ status: pathName === '/health' ? 'ok' : 'ready' }));
+          return;
+        }
+        res.writeHead(404).end();
+      },
+    );
+    await new Promise<void>((resolve) =>
+      automationReady!.listen({ host: '127.0.0.1', port: ports.automation }, () => resolve()),
+    );
     const dbUrl = (service: 'identity' | 'vehicle' | 'device') => activeMongo.uri(service);
     const common = {
       NODE_ENV: 'test',
@@ -374,6 +398,7 @@ async function main() {
         IDENTITY_SERVICE_URL: `https://localhost:${ports.identity}`,
         VEHICLE_SERVICE_URL: `https://localhost:${ports.vehicle}`,
         DEVICE_SERVICE_URL: `https://localhost:${ports.device}`,
+        AUTOMATION_SERVICE_URL: `https://localhost:${ports.automation}`,
         TLS_CA_PATH: caCert,
         PROXY_TIMEOUT_MS: '5000',
       }),
@@ -1109,6 +1134,13 @@ async function main() {
   } finally {
     await mongoClient?.close().catch(() => undefined);
     for (const c of children.reverse()) await stop(c);
+    await new Promise<void>((resolve) => {
+      if (!automationReady) {
+        resolve();
+        return;
+      }
+      automationReady.close(() => resolve());
+    });
     await authenticatedMongo?.cleanup();
     await rm(dir, { recursive: true, force: true });
   }

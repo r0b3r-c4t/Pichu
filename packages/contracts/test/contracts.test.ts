@@ -69,6 +69,33 @@ test('vehicle, device and automation contracts validate their public DTOs', () =
   });
   const state = reportedStateSchema.safeParse({
     moduleId: '507f1f77bcf86cd799439011',
+    vehicleId: '507f1f77bcf86cd799439012',
+    deviceId: '507f1f77bcf86cd799439013',
+    schemaKind: 'SUNROOF_POSITION',
+    schemaVersion: 1,
+    quality: 'MEASURED',
+    value: { position: 'CLOSED' },
+    observationSource: 'DEVICE_SENSOR',
+    observedAt: '2026-11-02T12:00:00.000Z',
+    observationTimeTrust: 'TRUSTED',
+    receivedAt: '2026-11-02T12:00:01.000Z',
+    emitter: {
+      type: 'DEVICE',
+      deviceId: '507f1f77bcf86cd799439013',
+      credentialId: '507f1f77bcf86cd799439014',
+      credentialFingerprint: `sha256:${'a'.repeat(64)}`,
+    },
+    transport: { channel: 'PHONE_RELAY_BLE' },
+    reportId: 'rep-1',
+    bootId: 'boot-1',
+    bootCounter: 1,
+    sequence: 0,
+    commandId: null,
+    appliedConfigurationVersion: null,
+    revision: 0,
+  });
+  const legacyPlaceholder = reportedStateSchema.safeParse({
+    moduleId: '507f1f77bcf86cd799439011',
     state: { position: 'closed' },
     reportedAt: '2026-11-02T12:00:00.000Z',
     sourceDeviceId: null,
@@ -77,6 +104,7 @@ test('vehicle, device and automation contracts validate their public DTOs', () =
   assert.equal(vehicle.success, true);
   assert.equal(device.success, true);
   assert.equal(state.success, true);
+  assert.equal(legacyPlaceholder.success, false);
 });
 
 test('device linking contracts require cryptographic key material and canonical proof', () => {

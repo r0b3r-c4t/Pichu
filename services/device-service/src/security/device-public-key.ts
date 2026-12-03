@@ -1,8 +1,12 @@
 import { createHash, createPublicKey, verify, type KeyObject } from 'node:crypto';
 import {
+  DEVICE_CAPABILITIES_PROTOCOL_VERSION,
+  DEVICE_CAPABILITY_LIMITS,
   DEVICE_CREDENTIAL_ROTATION_PROOF_ROLES,
   DEVICE_CREDENTIAL_ROTATION_PROTOCOL_VERSION,
   DEVICE_LINK_PROTOCOL_VERSION,
+  deviceCapabilityManifestSchema,
+  type DeviceCapabilityManifest,
   type DeviceCredentialRotationProofRole,
 } from '@pichu/contracts';
 
@@ -152,6 +156,106 @@ export function buildDeviceCredentialRotationProofMessage(
     fields.challenge,
   ].join('\n');
   return Buffer.from(canonical, 'utf8');
+}
+
+export interface DeviceCapabilityAttestationMessageFields {
+  readonly deviceId: string;
+  readonly vehicleId: string;
+  readonly actorUserId: string;
+  readonly actorMembershipId: string;
+  readonly credentialId: string;
+  readonly credentialFingerprint: string;
+  readonly challengeId: string;
+  readonly challenge: string;
+  readonly manifest: DeviceCapabilityManifest;
+}
+
+export class DeviceCapabilityManifestError extends Error {
+  constructor() {
+    super('Invalid canonical device capability manifest');
+    this.name = 'DeviceCapabilityManifestError';
+  }
+}
+
+/**
+ * Canonical manifest lines (sequence, protocol, firmware, count, one line per capability).
+ * Throws `DeviceCapabilityManifestError` unless the manifest is already in canonical order.
+ */
+export function buildDeviceCapabilityManifestLines(manifest: unknown): string[] {
+  const parsed = deviceCapabilityManifestSchema.safeParse(manifest);
+  if (!parsed.success) throw new DeviceCapabilityManifestError();
+  const value = parsed.data;
+  return [
+    String(value.manifestSequence),
+    String(value.protocolVersion),
+    value.firmwareVersion,
+    String(value.capabilities.length),
+    ...value.capabilities.map((capability) =>
+      [
+        capability.capabilityKey,
+        capability.kind,
+        String(capability.capabilityVersion),
+        capability.supportedConfigSchemaVersions.map(String).join(','),
+        capability.supportedActions.join(','),
+      ].join('|'),
+    ),
+  ];
+}
+
+/**
+ * Reconstructs the canonical UTF-8 domain-separated capability attestation message:
+ *
+ *   pichu-device-capabilities-v1
+ *   <deviceId>
+ *   <vehicleId>
+ *   <actorUserId>
+ *   <actorMembershipId>
+ *   <credentialId>
+ *   <credentialFingerprint>
+ *   <challengeId>
+ *   <challenge>
+ *   <manifestSequence>
+ *   <protocolVersion>
+ *   <firmwareVersion>
+ *   <capabilityCount>
+ *   <capabilityKey>|<kind>|<capabilityVersion>|<configSchemaVersions,...>|<actions,...>   (xN)
+ *
+ * Lines are joined with LF (`\n`, 0x0A) with no trailing newline. Integers are base-10 without
+ * sign or leading zeros; lists keep strictly ascending ASCII/numeric order; no field may contain
+ * LF, `|` or `,`. An empty capability list (count `0`, no capability lines) is a valid withdrawal.
+ */
+export function buildDeviceCapabilityAttestationMessage(
+  fields: DeviceCapabilityAttestationMessageFields,
+): Buffer {
+  if (
+    !OBJECT_ID_HEX_PATTERN.test(fields.deviceId) ||
+    !OBJECT_ID_HEX_PATTERN.test(fields.vehicleId) ||
+    !OBJECT_ID_HEX_PATTERN.test(fields.actorUserId) ||
+    !OBJECT_ID_HEX_PATTERN.test(fields.actorMembershipId) ||
+    !OBJECT_ID_HEX_PATTERN.test(fields.credentialId) ||
+    !DEVICE_KEY_FINGERPRINT_PATTERN.test(fields.credentialFingerprint) ||
+    !OBJECT_ID_HEX_PATTERN.test(fields.challengeId) ||
+    !CANONICAL_CHALLENGE_NONCE_PATTERN.test(fields.challenge)
+  ) {
+    throw new Error('Invalid canonical device capability attestation fields');
+  }
+  const canonical = [
+    DEVICE_CAPABILITIES_PROTOCOL_VERSION,
+    fields.deviceId,
+    fields.vehicleId,
+    fields.actorUserId,
+    fields.actorMembershipId,
+    fields.credentialId,
+    fields.credentialFingerprint,
+    fields.challengeId,
+    fields.challenge,
+    ...buildDeviceCapabilityManifestLines(fields.manifest),
+  ].join('\n');
+  const message = Buffer.from(canonical, 'utf8');
+  if (message.length > DEVICE_CAPABILITY_LIMITS.canonicalMessageBytes) {
+    throw new DeviceCapabilityManifestError();
+  }
+  return message;
 }
 
 /**

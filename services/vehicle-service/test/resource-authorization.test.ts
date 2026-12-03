@@ -231,6 +231,22 @@ class InMemoryAuthorizationPersistence implements AuthorizationPersistence {
     return this.grants.find((grant) => isEffectiveGrant(grant, key, request, now))?._id ?? null;
   }
 
+  async findEffectiveModuleGrantResourceIds(
+    key: GrantBindingKey,
+    request: EffectiveGrantRequest,
+    resourceIds: readonly Types.ObjectId[],
+    now: Date,
+    session: ClientSession | undefined,
+  ) {
+    this.record('findEffectiveModuleGrantResourceIds', session);
+    this.grantRequests.push(request);
+    return resourceIds.filter((resourceId) =>
+      this.grants.some((grant) =>
+        isEffectiveGrant(grant, key, { ...request, resource: { type: 'MODULE', resourceId } }, now),
+      ),
+    );
+  }
+
   async findEffectiveGrantKeys(
     keys: readonly GrantBindingKey[],
     request: EffectiveGrantRequest,
@@ -296,6 +312,48 @@ function context(
     ...overrides,
   };
 }
+
+test('MODULE batch resolves ten grants with at most one grant query', async () => {
+  const world = createWorld();
+  const member = world.addMember([]);
+  const moduleIds = Array.from({ length: 10 }, () => new Types.ObjectId());
+  for (const moduleId of moduleIds.slice(0, 4)) {
+    world.persistence.grants.push(
+      grantRecord(member, {
+        scopeType: 'MODULE',
+        scopeResourceId: moduleId,
+        permissions: ['module:read'],
+      }),
+    );
+  }
+  const decisions = await world.service.evaluateModulePermissionsBatch(
+    {
+      actorUserId: member.userId,
+      vehicleId: world.vehicle._id,
+      channel: 'ONLINE',
+      permission: 'module:read',
+      items: moduleIds.map((moduleId) => ({
+        moduleId,
+        binding: createVerifiedExternalResourceBinding({
+          scopeType: 'MODULE',
+          resourceId: moduleId,
+          vehicleId: world.vehicle._id,
+          isActive: true,
+        }),
+      })),
+    },
+    { clock: fixedClock },
+  );
+  assert.deepEqual(
+    decisions.map((decision) => decision.allowed),
+    moduleIds.map((_, index) => index < 4),
+  );
+  assert.equal(
+    world.persistence.calls.filter((call) => call === 'findEffectiveModuleGrantResourceIds').length,
+    1,
+  );
+  assert.equal(world.persistence.calls.filter((call) => call === 'findEffectiveGrantId').length, 0);
+});
 
 function externalResource(
   world: World,
@@ -1463,7 +1521,7 @@ test('POST /vehicles maps a transactional outage to 503 and a programming error 
   assert.equal(control.attempts, 2);
 });
 
-test('only the authorized Device adapter may mint external resource bindings in production', async () => {
+test('only authorized resource-owner adapters may mint external bindings in production', async () => {
   const sourceRoot = path.resolve(import.meta.dirname, '../src');
   const files: string[] = [];
   const walk = async (directory: string): Promise<void> => {
@@ -1477,7 +1535,7 @@ test('only the authorized Device adapter may mint external resource bindings in 
     }
   };
   await walk(sourceRoot);
-  // Any mention (call, alias import, re-export) outside these exact three files is forbidden.
+  // Any mention (call, alias import, re-export) outside these exact adapters is forbidden.
   const mentions = new Map<string, number>();
   for (const file of files) {
     const source = await readFile(file, 'utf8');
@@ -1487,6 +1545,7 @@ test('only the authorized Device adapter may mint external resource bindings in 
     }
   }
   assert.deepEqual([...mentions.keys()].sort(), [
+    'services/automation-authorization.service.ts',
     'services/device-client.service.ts',
     'services/resource-authorization.service.ts',
     'services/vehicle.service.ts',
@@ -1509,7 +1568,7 @@ test('only the authorized Device adapter may mint external resource bindings in 
   );
   assert.doesNotMatch(reexport, /createVerifiedExternalResourceBinding\s*\(/);
 
-  // device-client.service.ts is the sole authorized production caller, with 1 import and 1 call.
+  // Each resource-owning adapter imports the factory and only calls it at binding boundaries.
   const adapter = await readFile(
     path.join(sourceRoot, 'services/device-client.service.ts'),
     'utf8',
@@ -1518,7 +1577,19 @@ test('only the authorized Device adapter may mint external resource bindings in 
   assert.equal(
     adapter.match(/createVerifiedExternalResourceBinding\s*\(/g)?.length,
     1,
-    'sole production call site inside buildVerifiedSnapshot',
+    'Device adapter call site inside buildVerifiedSnapshot',
   );
   assert.doesNotMatch(adapter, /export\s*\{[^}]*createVerifiedExternalResourceBinding/);
+
+  const automationAdapter = await readFile(
+    path.join(sourceRoot, 'services/automation-authorization.service.ts'),
+    'utf8',
+  );
+  assert.equal(mentions.get('services/automation-authorization.service.ts'), 3);
+  assert.equal(
+    automationAdapter.match(/createVerifiedExternalResourceBinding\s*\(/g)?.length,
+    2,
+    'Automation adapter single and batch call sites',
+  );
+  assert.doesNotMatch(automationAdapter, /export\s*\{[^}]*createVerifiedExternalResourceBinding/);
 });

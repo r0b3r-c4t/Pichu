@@ -27,6 +27,7 @@ import {
   resolveAttemptNow,
   type DeviceClockOptions,
 } from './device-errors.js';
+import { invalidateDeviceCapabilityEvidenceInSession } from './device-capability-invalidation.service.js';
 import {
   computeCanonicalIdempotencyRequestHash,
   executeIdempotentDeviceMutation,
@@ -464,6 +465,12 @@ export async function completeDeviceCredentialRotation(
               'Previous credential could not be revoked atomically',
             );
           }
+
+          await invalidateDeviceCapabilityEvidenceInSession(
+            { deviceId, reason: 'CREDENTIAL_ROTATED', signingCredentialId: previousCredential._id },
+            session,
+            now,
+          );
 
           await options.afterPreviousRevokedInTransaction?.(session);
 

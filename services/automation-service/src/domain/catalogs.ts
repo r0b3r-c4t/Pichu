@@ -1,9 +1,11 @@
-import type { z } from 'zod';
+import { z } from 'zod';
 import {
   AUTOMATION_RULE_SPEC_MAX_BYTES,
   CAPABILITY_KEY_PATTERN,
   MODULE_CONFIGURATION_MAX_BYTES,
   RULE_KIND_PATTERN,
+  VEHICLE_MODULE_KINDS,
+  type VehicleModuleKind,
 } from '../models/automation-constants.js';
 import { AutomationServiceError } from '../services/automation-errors.js';
 import { CanonicalJsonError, canonicalJson, domainHash, isPlainObject } from './canonical-json.js';
@@ -11,21 +13,33 @@ import { CanonicalJsonError, canonicalJson, domainHash, isPlainObject } from './
 export const MODULE_CONFIGURATION_HASH_DOMAIN = 'pichu-module-configuration-v1';
 export const AUTOMATION_RULE_HASH_DOMAIN = 'pichu-automation-rule-v1';
 
-export interface ConfigurationSchemaEntry {
-  readonly capabilityKey: string;
-  readonly schemaVersion: number;
-  readonly parameters: z.ZodType;
-}
+export type ConfigurationSchemaEntry =
+  | {
+      readonly kind: VehicleModuleKind;
+      readonly capabilityKey?: never;
+      readonly schemaVersion: number;
+      readonly parameters: z.ZodType;
+    }
+  | {
+      readonly kind?: never;
+      readonly capabilityKey: string;
+      readonly schemaVersion: number;
+      readonly parameters: z.ZodType;
+    };
 
 export interface RuleDefinitionEntry {
   readonly kind: string;
   readonly schemaVersion: number;
   readonly spec: z.ZodType;
+  readonly executionSupported: boolean;
 }
 
 export interface ConfigurationCatalog {
   readonly size: number;
-  find(capabilityKey: string, schemaVersion: number): ConfigurationSchemaEntry | undefined;
+  find(
+    identity: { kind: VehicleModuleKind; capabilityKey: string },
+    schemaVersion: number,
+  ): ConfigurationSchemaEntry | undefined;
 }
 
 export interface RuleCatalog {
@@ -42,38 +56,62 @@ function assertSchemaVersion(value: number): void {
   }
 }
 
-/** TKT-018 approves no production schemas (D4); any entry must come from an explicit test setup. */
-function assertCatalogAllowedInEnvironment(size: number): void {
-  if (size > 0 && process.env.NODE_ENV === 'production') {
-    throw new Error('Non-empty automation catalogs are not approved for production');
+function assertCatalogAllowedInEnvironment(
+  kind: 'configuration' | 'rule',
+  size: number,
+  productionApproved: boolean,
+): void {
+  if (size > 0 && process.env.NODE_ENV === 'production' && !productionApproved) {
+    throw new Error(`Non-empty automation ${kind} catalogs are not approved for production`);
   }
 }
 
-export function createConfigurationCatalog(
+function buildConfigurationCatalog(
   entries: readonly ConfigurationSchemaEntry[],
+  productionApproved: boolean,
 ): ConfigurationCatalog {
-  assertCatalogAllowedInEnvironment(entries.length);
+  assertCatalogAllowedInEnvironment('configuration', entries.length, productionApproved);
   const byKey = new Map<string, ConfigurationSchemaEntry>();
   for (const entry of entries) {
-    if (!CAPABILITY_KEY_PATTERN.test(entry.capabilityKey)) {
+    const hasKind = entry.kind !== undefined;
+    const hasCapabilityKey = entry.capabilityKey !== undefined;
+    if (hasKind === hasCapabilityKey) {
+      throw new TypeError('Catalog entry must select exactly one of kind or capabilityKey');
+    }
+    if (hasKind && !(VEHICLE_MODULE_KINDS as readonly string[]).includes(entry.kind as string)) {
+      throw new TypeError('Catalog module kind is invalid');
+    }
+    if (hasCapabilityKey && !CAPABILITY_KEY_PATTERN.test(entry.capabilityKey as string)) {
       throw new TypeError('Catalog capabilityKey is invalid');
     }
     assertSchemaVersion(entry.schemaVersion);
-    const key = `${entry.capabilityKey}@${entry.schemaVersion}`;
+    const key = hasKind
+      ? `kind:${entry.kind}@${entry.schemaVersion}`
+      : `capability:${entry.capabilityKey}@${entry.schemaVersion}`;
     if (byKey.has(key)) throw new TypeError('Duplicate configuration schema in catalog');
     byKey.set(key, Object.freeze({ ...entry }));
   }
   const catalog: ConfigurationCatalog = Object.freeze({
     size: byKey.size,
-    find: (capabilityKey: string, schemaVersion: number) =>
-      byKey.get(`${capabilityKey}@${schemaVersion}`),
+    find: (identity: { kind: VehicleModuleKind; capabilityKey: string }, schemaVersion: number) =>
+      byKey.get(`capability:${identity.capabilityKey}@${schemaVersion}`) ??
+      byKey.get(`kind:${identity.kind}@${schemaVersion}`),
   });
   configurationCatalogs.add(catalog);
   return catalog;
 }
 
-export function createRuleCatalog(entries: readonly RuleDefinitionEntry[]): RuleCatalog {
-  assertCatalogAllowedInEnvironment(entries.length);
+export function createConfigurationCatalog(
+  entries: readonly ConfigurationSchemaEntry[],
+): ConfigurationCatalog {
+  return buildConfigurationCatalog(entries, false);
+}
+
+export function createRuleCatalog(
+  entries: readonly RuleDefinitionEntry[],
+  productionApproved = false,
+): RuleCatalog {
+  assertCatalogAllowedInEnvironment('rule', entries.length, productionApproved);
   const byKey = new Map<string, RuleDefinitionEntry>();
   for (const entry of entries) {
     if (!RULE_KIND_PATTERN.test(entry.kind)) throw new TypeError('Catalog rule kind is invalid');
@@ -98,8 +136,40 @@ export function isRuleCatalog(value: unknown): value is RuleCatalog {
   return typeof value === 'object' && value !== null && ruleCatalogs.has(value);
 }
 
-export const PRODUCTION_CONFIGURATION_CATALOG = createConfigurationCatalog([]);
-export const PRODUCTION_RULE_CATALOG = createRuleCatalog([]);
+export const PRODUCTION_CONFIGURATION_CATALOG = buildConfigurationCatalog(
+  [
+    {
+      kind: 'SUNROOF',
+      schemaVersion: 1,
+      parameters: z.strictObject({}),
+    },
+  ],
+  true,
+);
+const IANA_TIME_ZONES = new Set(Intl.supportedValuesOf('timeZone'));
+
+export const PRODUCTION_RULE_CATALOG = createRuleCatalog(
+  [
+    {
+      kind: 'SUNROOF_SCHEDULED_ACTION',
+      schemaVersion: 1,
+      executionSupported: false,
+      spec: z.strictObject({
+        trigger: z.strictObject({
+          kind: z.literal('DAILY_TIME'),
+          localTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+          // Exact membership intentionally rejects aliases instead of silently canonicalizing them.
+          timeZone: z.string().refine((value) => IANA_TIME_ZONES.has(value)),
+        }),
+        action: z.strictObject({
+          kind: z.literal('MODULE_ACTION'),
+          action: z.literal('CLOSE'),
+        }),
+      }),
+    },
+  ],
+  true,
+);
 
 /**
  * Defense in depth only: closed catalog schemas are the primary control. Firmware-owned physical
@@ -175,7 +245,12 @@ function canonicalOrNull(value: unknown): string | null {
 /** Validates against a closed schema; schemas that strip or transform input are rejected. */
 export function validateModuleConfiguration(
   catalog: ConfigurationCatalog,
-  input: { capabilityKey: string; schemaVersion: number; parameters: unknown },
+  input: {
+    kind: VehicleModuleKind;
+    capabilityKey: string;
+    schemaVersion: number;
+    parameters: unknown;
+  },
 ): { parametersHash: string } {
   const invalid = (message: string) => new AutomationServiceError('INVALID_CONFIGURATION', message);
   if (!isPlainObject(input.parameters)) throw invalid('Configuration parameters must be an object');
@@ -187,7 +262,10 @@ export function validateModuleConfiguration(
   if (findSafetyCriticalKey(input.parameters) !== undefined) {
     throw invalid('Physical safety limits are not configurable');
   }
-  const entry = catalog.find(input.capabilityKey, input.schemaVersion);
+  const entry = catalog.find(
+    { kind: input.kind, capabilityKey: input.capabilityKey },
+    input.schemaVersion,
+  );
   if (!entry) {
     throw new AutomationServiceError(
       'UNSUPPORTED_CONFIGURATION_SCHEMA',

@@ -4,6 +4,10 @@ import mongoose, { Types } from 'mongoose';
 import {
   deviceIdempotencyKeySchema,
   deviceReferenceParamsSchema,
+  internalModulePermissionBatchEvaluationRequestSchema,
+  internalModulePermissionBatchEvaluationResponseSchema,
+  internalModulePermissionEvaluationEnvelopeSchema,
+  internalModulePermissionEvaluationResponseSchema,
   internalInvitationCreateRequestSchema,
   internalInvitationRevokeRequestSchema,
   internalMemberLeaveRequestSchema,
@@ -14,6 +18,8 @@ import {
   internalReceivedInvitationListQuerySchema,
   internalVehicleArchiveRequestSchema,
   internalVehicleCreateRequestSchema,
+  internalVehicleDeviceCapabilityChallengeRequestSchema,
+  internalVehicleDeviceCapabilityManifestConfirmRequestSchema,
   internalVehicleDeviceChallengeRequestSchema,
   internalVehicleDeviceCompromiseRequestSchema,
   internalVehicleDeviceCredentialRevokeRequestSchema,
@@ -62,10 +68,13 @@ import {
   completeVehicleDeviceCredentialRotation,
   completeVehicleDeviceLink,
   compromiseVehicleDevice,
+  confirmVehicleDeviceCapabilityManifest,
   DeviceUpstreamTimeoutError,
   DeviceUpstreamUnavailableError,
   getDirectDeviceDetail,
+  getVehicleDeviceCapabilities,
   getVehicleScopedDeviceDetail,
+  issueVehicleDeviceCapabilityChallenge,
   issueVehicleDeviceChallenge,
   issueVehicleDeviceRotationChallenge,
   listVehicleDeviceRevocations,
@@ -98,6 +107,10 @@ import { getInternalPrincipal, internalAuthPlugin } from '@pichu/internal-auth-a
 import type { KeyEntry, Keyring } from '@pichu/internal-auth';
 import type { NonceStore } from '@pichu/internal-auth-adapters/types';
 import type { ServerOptions } from 'node:https';
+import {
+  automationAuthorization,
+  type AutomationAuthorizationService,
+} from './services/automation-authorization.service.js';
 
 export interface VehicleRuntimeConfig {
   readonly identityServiceUrl: string;
@@ -115,6 +128,7 @@ export interface VehicleAppDependencies {
     bodyLimit?: number;
   };
   runtimeConfig?: VehicleRuntimeConfig;
+  automationAuthorization?: AutomationAuthorizationService;
   readinessCheck?: () => Promise<void>;
   https?: ServerOptions;
 }
@@ -183,6 +197,13 @@ function sendValidationError(reply: FastifyReply, request: FastifyRequest, messa
     message,
     requestId: responseRequestId(request),
   });
+}
+
+function parseAutomationAuthorizationBody(body: unknown) {
+  const parsed = internalModulePermissionEvaluationEnvelopeSchema.safeParse(body);
+  if (!parsed.success) return null;
+  const { moduleDescriptor, ...request } = parsed.data;
+  return { request, moduleDescriptor };
 }
 
 /** Identity could not confirm the invitee; mapped to 503/504 without disclosing existence. */
@@ -294,6 +315,8 @@ export function createApp(dependencies?: VehicleAppDependencies): FastifyInstanc
   };
 
   const readinessCheck = dependencies?.readinessCheck ?? (() => assertVehicleDatabaseReady());
+  const automationAuthorizationService =
+    dependencies?.automationAuthorization ?? automationAuthorization;
 
   app.get('/health', async () => ({ status: 'ok', service: 'vehicle-service' }));
   app.get('/health/live', async () => ({ status: 'ok', service: 'vehicle-service' }));
@@ -312,6 +335,61 @@ export function createApp(dependencies?: VehicleAppDependencies): FastifyInstanc
   void app.register(docsRoutes);
 
   const registerProtectedRoutes = async (scope: FastifyInstance) => {
+    scope.post<{ Params: { vehicleId: string } }>(
+      '/vehicles/:vehicleId/automation/authorization/evaluate',
+      { config: { internalOperation: 'automationAuthorizationEvaluate' } },
+      async (request, reply) => {
+        const principal = getInternalPrincipal(request);
+        const params = vehicleParamsSchema.safeParse(request.params);
+        const parsed = parseAutomationAuthorizationBody(request.body);
+        if (principal.sender !== 'automation-service' || !params.success || !parsed) {
+          return sendValidationError(reply, request, 'Invalid automation authorization request');
+        }
+        try {
+          const response = await automationAuthorizationService.evaluate({
+            pathVehicleId: new Types.ObjectId(params.data.vehicleId),
+            request: parsed.request,
+            moduleDescriptor: parsed.moduleDescriptor,
+          });
+          return internalModulePermissionEvaluationResponseSchema.parse(response);
+        } catch (error) {
+          if (error instanceof VehicleServiceError) {
+            return sendDomainError(reply, request, error);
+          }
+          throw error;
+        }
+      },
+    );
+
+    scope.post<{ Params: { vehicleId: string } }>(
+      '/vehicles/:vehicleId/automation/authorization/evaluate-batch',
+      { config: { internalOperation: 'automationAuthorizationEvaluateBatch' } },
+      async (request, reply) => {
+        const principal = getInternalPrincipal(request);
+        const params = vehicleParamsSchema.safeParse(request.params);
+        const body = internalModulePermissionBatchEvaluationRequestSchema.safeParse(request.body);
+        if (principal.sender !== 'automation-service' || !params.success || !body.success) {
+          return sendValidationError(
+            reply,
+            request,
+            'Invalid batch automation authorization request',
+          );
+        }
+        try {
+          const response = await automationAuthorizationService.evaluateBatch({
+            pathVehicleId: new Types.ObjectId(params.data.vehicleId),
+            request: body.data,
+          });
+          return internalModulePermissionBatchEvaluationResponseSchema.parse(response);
+        } catch (error) {
+          if (error instanceof VehicleServiceError) {
+            return sendDomainError(reply, request, error);
+          }
+          throw error;
+        }
+      },
+    );
+
     scope.post(
       '/vehicles',
       { config: { internalOperation: 'vehicleCreate' } },
@@ -1561,6 +1639,150 @@ export function createApp(dependencies?: VehicleAppDependencies): FastifyInstanc
         }
       },
     );
+
+    scope.post<{ Params: { vehicleId: string; deviceId: string } }>(
+      '/vehicles/:vehicleId/devices/:deviceId/capabilities/challenge',
+      { config: { internalOperation: 'deviceCapabilityChallenge' } },
+      async (request, reply) => {
+        const params = vehicleDeviceParamsSchema.safeParse(request.params);
+        const parsed = internalVehicleDeviceCapabilityChallengeRequestSchema.safeParse(
+          request.body,
+        );
+        if (!params.success || !parsed.success) {
+          return sendValidationError(reply, request, 'Invalid capability challenge request');
+        }
+        const actor = await authenticateActor(request, reply, parsed.data.userId);
+        if (!actor) {
+          return;
+        }
+        const deviceClient = createDeviceServiceClient(
+          request,
+          actor.clientConfig,
+          actor.runtime.deviceServiceUrl,
+        );
+        try {
+          const challenge = await issueVehicleDeviceCapabilityChallenge(
+            new Types.ObjectId(params.data.vehicleId),
+            new Types.ObjectId(params.data.deviceId),
+            new Types.ObjectId(parsed.data.userId),
+            { deviceClient, audit: createRequestAuditLogger(request) },
+          );
+          return reply.code(201).send({
+            challengeId: challenge.challengeId,
+            status: 'ACTIVE',
+            message: 'Device capability attestation challenge issued',
+            data: challenge,
+            requestId: responseRequestId(request),
+          });
+        } catch (error) {
+          return handleDeviceOperationError(
+            reply,
+            request,
+            parsed.data.userId,
+            error,
+            params.data.vehicleId,
+          );
+        }
+      },
+    );
+
+    scope.post<{ Params: { vehicleId: string; deviceId: string } }>(
+      '/vehicles/:vehicleId/devices/:deviceId/capabilities',
+      { config: { internalOperation: 'deviceCapabilityManifestConfirm' } },
+      async (request, reply) => {
+        const principal = getInternalPrincipal(request);
+        const idempotencyKeyParsed = deviceIdempotencyKeySchema.safeParse(principal.idempotencyKey);
+        if (!idempotencyKeyParsed.success) {
+          return sendValidationError(reply, request, 'Missing or invalid Idempotency-Key header');
+        }
+        const params = vehicleDeviceParamsSchema.safeParse(request.params);
+        const parsed = internalVehicleDeviceCapabilityManifestConfirmRequestSchema.safeParse(
+          request.body,
+        );
+        if (!params.success || !parsed.success) {
+          return sendValidationError(reply, request, 'Invalid capability manifest request');
+        }
+        const actor = await authenticateActor(request, reply, parsed.data.userId);
+        if (!actor) {
+          return;
+        }
+        const deviceClient = createDeviceServiceClient(
+          request,
+          actor.clientConfig,
+          actor.runtime.deviceServiceUrl,
+        );
+        try {
+          const result = await confirmVehicleDeviceCapabilityManifest(
+            new Types.ObjectId(params.data.vehicleId),
+            new Types.ObjectId(params.data.deviceId),
+            new Types.ObjectId(parsed.data.userId),
+            {
+              challengeId: parsed.data.challengeId,
+              challenge: parsed.data.challenge,
+              manifest: parsed.data.manifest,
+              signature: parsed.data.signature,
+              idempotencyKey: idempotencyKeyParsed.data,
+            },
+            { deviceClient, audit: createRequestAuditLogger(request) },
+          );
+          return {
+            deviceId: result.receipt.deviceId,
+            replayed: result.replayed,
+            receipt: result.receipt,
+            currentDevice: result.currentDevice,
+            currentCapabilities: result.currentCapabilities,
+            message: 'Device capability manifest verified',
+            requestId: responseRequestId(request),
+          };
+        } catch (error) {
+          return handleDeviceOperationError(
+            reply,
+            request,
+            parsed.data.userId,
+            error,
+            params.data.vehicleId,
+          );
+        }
+      },
+    );
+
+    scope.get<{ Params: { vehicleId: string; deviceId: string } }>(
+      '/vehicles/:vehicleId/devices/:deviceId/capabilities',
+      { config: { internalOperation: 'deviceCapabilitiesGet' } },
+      async (request, reply) => {
+        const params = vehicleDeviceParamsSchema.safeParse(request.params);
+        const query = internalVehicleGetQuerySchema.safeParse(request.query);
+        if (!params.success || !query.success) {
+          return sendValidationError(reply, request, 'Invalid capability request');
+        }
+        const actor = await authenticateActor(request, reply, query.data.userId);
+        if (!actor) {
+          return;
+        }
+        const deviceClient = createDeviceServiceClient(
+          request,
+          actor.clientConfig,
+          actor.runtime.deviceServiceUrl,
+        );
+        try {
+          const data = await getVehicleDeviceCapabilities(
+            new Types.ObjectId(params.data.vehicleId),
+            new Types.ObjectId(params.data.deviceId),
+            new Types.ObjectId(query.data.userId),
+            { deviceClient, audit: createRequestAuditLogger(request) },
+          );
+          return { data, requestId: responseRequestId(request) };
+        } catch (error) {
+          return handleDeviceOperationError(
+            reply,
+            request,
+            query.data.userId,
+            error,
+            params.data.vehicleId,
+          );
+        }
+      },
+    );
   };
 
   if (dependencies) {
@@ -1571,6 +1793,16 @@ export function createApp(dependencies?: VehicleAppDependencies): FastifyInstanc
       nonces: dependencies.internalAuth.nonces,
       bodyLimit: dependencies.internalAuth.bodyLimit,
       policies: {
+        automationAuthorizationEvaluate: {
+          method: 'POST',
+          route: '/vehicles/:vehicleId/automation/authorization/evaluate',
+          senders: ['automation-service'],
+        },
+        automationAuthorizationEvaluateBatch: {
+          method: 'POST',
+          route: '/vehicles/:vehicleId/automation/authorization/evaluate-batch',
+          senders: ['automation-service'],
+        },
         vehicleCreate: { method: 'POST', route: '/vehicles', senders: ['api-gateway'] },
         vehicleList: { method: 'GET', route: '/vehicles', senders: ['api-gateway'] },
         vehicleGet: { method: 'GET', route: '/vehicles/:vehicleId', senders: ['api-gateway'] },
@@ -1702,6 +1934,21 @@ export function createApp(dependencies?: VehicleAppDependencies): FastifyInstanc
         deviceRevocationList: {
           method: 'GET',
           route: '/vehicles/:vehicleId/devices/:deviceId/revocations',
+          senders: ['api-gateway'],
+        },
+        deviceCapabilityChallenge: {
+          method: 'POST',
+          route: '/vehicles/:vehicleId/devices/:deviceId/capabilities/challenge',
+          senders: ['api-gateway'],
+        },
+        deviceCapabilityManifestConfirm: {
+          method: 'POST',
+          route: '/vehicles/:vehicleId/devices/:deviceId/capabilities',
+          senders: ['api-gateway'],
+        },
+        deviceCapabilitiesGet: {
+          method: 'GET',
+          route: '/vehicles/:vehicleId/devices/:deviceId/capabilities',
           senders: ['api-gateway'],
         },
       },

@@ -13,9 +13,21 @@
     "test:integration": "tsx --test test/integration/*.integration.test.ts",
     "migrate:automation-foundation:preflight": "node --env-file=.env --import tsx src/scripts/automation-foundation-migration.ts --preflight",
     "migrate:automation-foundation": "node --env-file=.env --import tsx src/scripts/automation-foundation-migration.ts --apply",
-    "migrate:automation-foundation:postflight": "node --env-file=.env --import tsx src/scripts/automation-foundation-migration.ts --postflight"
+    "migrate:automation-foundation:postflight": "node --env-file=.env --import tsx src/scripts/automation-foundation-migration.ts --postflight",
+    "migrate:automation-http:preflight": "node --env-file=.env --import tsx src/scripts/automation-http-migration.ts --preflight",
+    "migrate:automation-http": "node --env-file=.env --import tsx src/scripts/automation-http-migration.ts --apply",
+    "migrate:automation-http:postflight": "node --env-file=.env --import tsx src/scripts/automation-http-migration.ts --postflight",
+    "migrate:automation-rules:preflight": "node --env-file=.env --import tsx src/scripts/automation-rule-migration.ts --preflight",
+    "migrate:automation-rules": "node --env-file=.env --import tsx src/scripts/automation-rule-migration.ts --apply",
+    "migrate:automation-rules:postflight": "node --env-file=.env --import tsx src/scripts/automation-rule-migration.ts --postflight",
+    "migrate:automation-reported-state:preflight": "node --env-file=.env --import tsx src/scripts/automation-reported-state-migration.ts --preflight",
+    "migrate:automation-reported-state": "node --env-file=.env --import tsx src/scripts/automation-reported-state-migration.ts --apply",
+    "migrate:automation-reported-state:postflight": "node --env-file=.env --import tsx src/scripts/automation-reported-state-migration.ts --postflight"
   },
   "dependencies": {
+    "@pichu/contracts": "workspace:*",
+    "@pichu/internal-auth": "workspace:*",
+    "@pichu/internal-auth-adapters": "workspace:*",
     "@fastify/swagger": "^9.9.3",
     "@fastify/swagger-ui": "^6.1.2",
     "fastify": "^5.6.2",

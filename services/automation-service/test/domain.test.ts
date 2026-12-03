@@ -7,6 +7,7 @@ import {
 import {
   assertModuleEnablementAllowed,
   assertVehicleModuleTransition,
+  evaluateEffectiveAvailability,
   isCapabilityEvidenceCurrent,
 } from '../src/domain/vehicle-module-lifecycle.js';
 import { AutomationServiceError } from '../src/services/automation-errors.js';
@@ -154,22 +155,133 @@ test('capability evidence must be verified, authoritative, in effect and unexpir
   assert.equal(isCapabilityEvidenceCurrent({ ...evidence, capabilityVersion: null }, now), false);
 });
 
-test('no enablement path exists in TKT-018, even with current evidence', () => {
-  assert.throws(
-    () => assertModuleEnablementAllowed({ status: 'DRAFT', capabilityVerification: evidence }, now),
-    code('MODULE_ENABLEMENT_UNAVAILABLE'),
+test('enablement requires a valid transition, current evidence and configuration', () => {
+  assert.doesNotThrow(() =>
+    assertModuleEnablementAllowed(
+      {
+        status: 'DRAFT',
+        capabilityVerification: evidence,
+        desiredConfigurationVersion: 1,
+      },
+      now,
+    ),
   );
   assert.throws(
     () =>
       assertModuleEnablementAllowed(
-        { status: 'DRAFT', capabilityVerification: { ...evidence, expiresAt: at(-1) } },
+        {
+          status: 'DRAFT',
+          capabilityVerification: { ...evidence, expiresAt: at(-1) },
+          desiredConfigurationVersion: 1,
+        },
         now,
       ),
     code('CAPABILITY_NOT_VERIFIED'),
   );
   assert.throws(
     () =>
-      assertModuleEnablementAllowed({ status: 'RETIRED', capabilityVerification: evidence }, now),
+      assertModuleEnablementAllowed(
+        {
+          status: 'DRAFT',
+          capabilityVerification: evidence,
+          desiredConfigurationVersion: null,
+        },
+        now,
+      ),
+    code('CONFIGURATION_REQUIRED'),
+  );
+  assert.throws(
+    () =>
+      assertModuleEnablementAllowed(
+        {
+          status: 'RETIRED',
+          capabilityVerification: evidence,
+          desiredConfigurationVersion: 1,
+        },
+        now,
+      ),
     code('INVALID_TRANSITION'),
+  );
+});
+
+const enabledModule = {
+  status: 'ENABLED' as const,
+  capabilityVerification: evidence,
+  desiredConfigurationVersion: 1,
+};
+const liveEvidence = {
+  kind: 'LIVE_EVIDENCE' as const,
+  capabilityStatus: 'VERIFIED' as const,
+  capabilityExpired: false,
+  deviceOperational: true,
+  credentialUsable: true,
+  configurationCompatible: true,
+  protocolCompatible: true,
+};
+
+test('effective availability evaluates administrative prerequisites before live evidence', () => {
+  assert.deepEqual(evaluateEffectiveAvailability(enabledModule, liveEvidence, now), {
+    status: 'AVAILABLE',
+    reason: null,
+  });
+  assert.equal(
+    evaluateEffectiveAvailability({ ...enabledModule, status: 'DISABLED' }, liveEvidence, now)
+      .status,
+    'ADMINISTRATIVELY_DISABLED',
+  );
+  assert.equal(
+    evaluateEffectiveAvailability(
+      { ...enabledModule, desiredConfigurationVersion: null },
+      liveEvidence,
+      now,
+    ).status,
+    'CONFIGURATION_MISSING',
+  );
+  assert.equal(
+    evaluateEffectiveAvailability(
+      {
+        ...enabledModule,
+        capabilityVerification: { ...evidence, expiresAt: now },
+      },
+      liveEvidence,
+      now,
+    ).status,
+    'AVAILABLE',
+    'historical persisted evidence is not treated as current technical evidence',
+  );
+});
+
+test('effective availability maps live and upstream failures to contract statuses', () => {
+  assert.equal(
+    evaluateEffectiveAvailability(
+      enabledModule,
+      { kind: 'UPSTREAM_FAILURE', reason: 'Device service timed out' },
+      now,
+    ).status,
+    'UPSTREAM_UNAVAILABLE',
+  );
+  assert.equal(
+    evaluateEffectiveAvailability(enabledModule, { ...liveEvidence, capabilityExpired: true }, now)
+      .status,
+    'CAPABILITY_EXPIRED',
+  );
+  for (const [field, status] of [
+    ['deviceOperational', 'DEVICE_NOT_OPERATIONAL'],
+    ['credentialUsable', 'CREDENTIAL_UNUSABLE'],
+    ['configurationCompatible', 'CONFIGURATION_INCOMPATIBLE'],
+    ['protocolCompatible', 'PROTOCOL_INCOMPATIBLE'],
+  ] as const) {
+    assert.equal(
+      evaluateEffectiveAvailability(enabledModule, { ...liveEvidence, [field]: false }, now).status,
+      status,
+    );
+  }
+  assert.equal(
+    evaluateEffectiveAvailability(
+      enabledModule,
+      { ...liveEvidence, capabilityStatus: 'WITHDRAWN' },
+      now,
+    ).status,
+    'CAPABILITY_WITHDRAWN',
   );
 });

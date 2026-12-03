@@ -15,6 +15,8 @@ import {
   memberPermissionsUpdateRequestSchema,
   memberReactivateRequestSchema,
   memberTransitionRequestSchema,
+  publicDeviceCapabilityChallengeRequestSchema,
+  publicDeviceCapabilityManifestConfirmRequestSchema,
   publicDeviceChallengeRequestSchema,
   publicDeviceCompromiseRequestSchema,
   publicDeviceCredentialRotateChallengeRequestSchema,
@@ -166,6 +168,12 @@ export const deviceCompromiseBodySchema = z.union([
   publicDeviceCompromiseRequestSchema,
 ]);
 export const vehicleDeviceRevocationListQueryInputSchema = vehicleDeviceRevocationListQuerySchema;
+export const deviceCapabilityChallengeBodySchema = z.union([
+  z.undefined(),
+  publicDeviceCapabilityChallengeRequestSchema,
+]);
+export const deviceCapabilityManifestConfirmBodySchema =
+  publicDeviceCapabilityManifestConfirmRequestSchema;
 export const idempotencyKeyInputSchema = deviceIdempotencyKeySchema;
 export const requiredIdempotencyKeyHeadersJsonSchema = {
   type: 'object',

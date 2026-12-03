@@ -3,6 +3,10 @@ import mongoose, { Types } from 'mongoose';
 import { z } from 'zod';
 import type {
   DeviceAdministrativeRevocationReason,
+  DeviceCapabilitiesRecord,
+  DeviceCapabilityChallenge,
+  DeviceCapabilityManifest,
+  DeviceCapabilityManifestReceipt,
   DeviceCompromiseReceipt,
   DeviceCredentialRevocationReason,
   DeviceCredentialRevocationReceipt,
@@ -273,6 +277,18 @@ function mapDomainErrorForMutation(error: DeviceUpstreamDomainError): VehicleSer
       return new VehicleServiceError('VALIDATION_ERROR', 'Invalid device public key');
     case 'INVALID_PROOF':
       return new VehicleServiceError('VALIDATION_ERROR', 'Invalid device cryptographic proof');
+    case 'INVALID_CAPABILITY_MANIFEST':
+      return new VehicleServiceError('VALIDATION_ERROR', 'Invalid capability manifest');
+    case 'INVALID_MANIFEST_SEQUENCE':
+      return new VehicleServiceError(
+        'CONFLICT',
+        'manifestSequence does not match the server-assigned sequence',
+      );
+    case 'DEVICE_NOT_ATTESTABLE':
+      return new VehicleServiceError(
+        'CONFLICT',
+        'Only linked ACTIVE devices can attest capabilities',
+      );
     case 'VALIDATION_ERROR':
     case 'INVALID_REVOCATION_REQUEST':
       return new VehicleServiceError('VALIDATION_ERROR', 'Invalid device request');
@@ -1220,7 +1236,9 @@ async function requireCanonicalOwnerForDevice(
     | 'device.credential_rotate_challenge'
     | 'device.credential_rotate'
     | 'device.compromise'
-    | 'device.revocation_list',
+    | 'device.revocation_list'
+    | 'device.capability_challenge'
+    | 'device.capability_attest',
   vehicleId: Types.ObjectId,
   deviceId: Types.ObjectId,
   actorUserId: Types.ObjectId,
@@ -1570,6 +1588,180 @@ export async function listVehicleDeviceRevocations(
     }
     throw error;
   }
+}
+
+/**
+ * Issues a capability attestation challenge. Restricted to the canonical OWNER (re-authorized on
+ * every request) of an ACTIVE device holding a usable credential.
+ */
+export async function issueVehicleDeviceCapabilityChallenge(
+  vehicleId: Types.ObjectId,
+  deviceId: Types.ObjectId,
+  actorUserId: Types.ObjectId,
+  ctx: VehicleDeviceOperationContext,
+): Promise<DeviceCapabilityChallenge> {
+  const audit = ctx.audit ?? defaultAuditLogger;
+  const ownerMembership = await requireCanonicalOwnerForDevice(
+    'device.capability_challenge',
+    vehicleId,
+    deviceId,
+    actorUserId,
+    ctx,
+  );
+
+  let snapshot: VerifiedDeviceSnapshot | null;
+  try {
+    snapshot = await ctx.deviceClient.getDeviceById(String(deviceId));
+  } catch (error) {
+    if (error instanceof DeviceUpstreamDomainError) {
+      throw mapDomainErrorForMutation(error);
+    }
+    throw error;
+  }
+
+  if (!snapshot || snapshot.record.vehicleId !== String(vehicleId)) {
+    throw new VehicleServiceError('NOT_FOUND', 'Device not found');
+  }
+  if (snapshot.record.status === 'REVOKED') {
+    throw new VehicleServiceError('CONFLICT', 'Revoked devices cannot attest capabilities');
+  }
+  if (snapshot.record.status === 'COMPROMISED') {
+    throw new VehicleServiceError('CONFLICT', 'Compromised devices cannot attest capabilities');
+  }
+  if (snapshot.record.status !== 'ACTIVE') {
+    throw new VehicleServiceError('CONFLICT', 'Only ACTIVE devices can attest capabilities');
+  }
+  if (!snapshot.record.credential.usable || !snapshot.record.operational) {
+    throw new VehicleServiceError('CONFLICT', 'Device credential is not usable');
+  }
+
+  try {
+    const challenge = await ctx.deviceClient.createCapabilityChallenge({
+      deviceId: String(deviceId),
+      vehicleId: String(vehicleId),
+      userId: String(actorUserId),
+      membershipId: String(ownerMembership._id),
+      expectedCredentialId: snapshot.record.credential.credentialId,
+      expectedFingerprint: snapshot.record.credential.fingerprint,
+    });
+    audit({
+      action: 'device.capability_challenge',
+      actorUserId: String(actorUserId),
+      vehicleId: String(vehicleId),
+      targetId: String(deviceId),
+      outcome: 'success',
+    });
+    return challenge;
+  } catch (error) {
+    if (error instanceof DeviceUpstreamDomainError) {
+      throw mapDomainErrorForMutation(error);
+    }
+    throw error;
+  }
+}
+
+/**
+ * Confirms a device-signed capability manifest idempotently. The canonical OWNER is
+ * re-authorized before every call, including replays; the historical `receipt` is never live
+ * evidence, only `currentCapabilities` is.
+ */
+export async function confirmVehicleDeviceCapabilityManifest(
+  vehicleId: Types.ObjectId,
+  deviceId: Types.ObjectId,
+  actorUserId: Types.ObjectId,
+  input: {
+    challengeId: string;
+    challenge: string;
+    manifest: DeviceCapabilityManifest;
+    signature: string;
+    idempotencyKey: string;
+  },
+  ctx: VehicleDeviceOperationContext,
+): Promise<{
+  replayed: boolean;
+  receipt: DeviceCapabilityManifestReceipt;
+  currentDevice: DeviceDetail;
+  currentCapabilities: DeviceCapabilitiesRecord;
+}> {
+  const audit = ctx.audit ?? defaultAuditLogger;
+  const ownerMembership = await requireCanonicalOwnerForDevice(
+    'device.capability_attest',
+    vehicleId,
+    deviceId,
+    actorUserId,
+    ctx,
+  );
+
+  try {
+    const outcome = await ctx.deviceClient.confirmCapabilityManifest({
+      deviceId: String(deviceId),
+      vehicleId: String(vehicleId),
+      userId: String(actorUserId),
+      membershipId: String(ownerMembership._id),
+      challengeId: input.challengeId,
+      challenge: input.challenge,
+      manifest: input.manifest,
+      signature: input.signature,
+      idempotencyKey: input.idempotencyKey,
+    });
+    audit({
+      action: 'device.capability_attest',
+      actorUserId: String(actorUserId),
+      vehicleId: String(vehicleId),
+      targetId: String(deviceId),
+      outcome: 'success',
+    });
+    return {
+      replayed: outcome.replayed,
+      receipt: outcome.receipt,
+      currentDevice: outcome.currentSnapshot.publicDetail,
+      currentCapabilities: outcome.currentCapabilities,
+    };
+  } catch (error) {
+    if (error instanceof DeviceUpstreamDomainError) {
+      throw mapDomainErrorForMutation(error);
+    }
+    throw error;
+  }
+}
+
+/** Live capability evidence, visible to exactly the subjects who may read the device detail. */
+export async function getVehicleDeviceCapabilities(
+  vehicleId: Types.ObjectId,
+  deviceId: Types.ObjectId,
+  actorUserId: Types.ObjectId,
+  ctx: VehicleDeviceOperationContext,
+): Promise<DeviceCapabilitiesRecord> {
+  const audit = ctx.audit ?? defaultAuditLogger;
+  await getVehicleScopedDeviceDetail(vehicleId, deviceId, actorUserId, ctx);
+
+  let record: DeviceCapabilitiesRecord | null;
+  try {
+    record = await ctx.deviceClient.getDeviceCapabilities({
+      deviceId: String(deviceId),
+      vehicleId: String(vehicleId),
+    });
+  } catch (error) {
+    if (error instanceof DeviceUpstreamDomainError && error.code === 'INCONSISTENT_DEVICE_STATE') {
+      audit({
+        action: 'device.capability_read',
+        actorUserId: String(actorUserId),
+        vehicleId: String(vehicleId),
+        targetId: String(deviceId),
+        outcome: 'denied',
+        reason: 'inconsistent_device_state',
+      });
+      throw new VehicleServiceError('NOT_FOUND', 'Device not found');
+    }
+    if (error instanceof DeviceUpstreamDomainError && error.status === 404) {
+      throw new VehicleServiceError('NOT_FOUND', 'Device not found');
+    }
+    throw error;
+  }
+  if (!record) {
+    throw new VehicleServiceError('NOT_FOUND', 'Device not found');
+  }
+  return record;
 }
 
 export { DeviceUpstreamTimeoutError, DeviceUpstreamUnavailableError };

@@ -38,6 +38,7 @@ import {
   executeIdempotentDeviceMutation,
   type IdempotentMutationResult,
 } from './device-idempotency.service.js';
+import { invalidateDeviceCapabilityEvidenceInSession } from './device-capability-invalidation.service.js';
 import { loadInternalDeviceInSession } from './device-query.service.js';
 
 const OBJECT_ID_PATTERN = /^[a-f0-9]{24}$/;
@@ -268,6 +269,11 @@ export async function revokeDevice(
           { $set: { usedAt: now } },
           { session },
         ),
+        invalidateDeviceCapabilityEvidenceInSession(
+          { deviceId, reason: 'DEVICE_REVOKED' },
+          session,
+          now,
+        ),
       ]);
 
       const internalRecord = await loadInternalDeviceInSession(deviceId, session, now);
@@ -424,6 +430,15 @@ async function revokeSingleCredentialInSession(
       { deviceId: params.deviceId, previousCredentialId: params.credentialId, usedAt: null },
       { $set: { usedAt: now } },
       { session },
+    ),
+    invalidateDeviceCapabilityEvidenceInSession(
+      {
+        deviceId: params.deviceId,
+        reason: 'CREDENTIAL_REVOKED',
+        signingCredentialId: params.credentialId,
+      },
+      session,
+      now,
     ),
   ]);
 
@@ -771,6 +786,11 @@ export async function compromiseDeviceWithIdempotency(
           { deviceId, usedAt: null },
           { $set: { usedAt: now } },
           { session },
+        ),
+        invalidateDeviceCapabilityEvidenceInSession(
+          { deviceId, reason: 'DEVICE_COMPROMISED' },
+          session,
+          now,
         ),
       ]);
 

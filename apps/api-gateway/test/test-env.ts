@@ -21,5 +21,15 @@ export const testInternalAuthEnv = {
       notAfter: 8_000_000_000_000_000,
       state: 'active',
     },
+    {
+      environment: 'test',
+      sender: 'api-gateway',
+      audience: 'automation-service',
+      keyId: 'gateway-automation-test',
+      secretBase64Url: Buffer.alloc(32, 23).toString('base64url'),
+      notBefore: 1,
+      notAfter: 8_000_000_000_000_000,
+      state: 'active',
+    },
   ]),
 };

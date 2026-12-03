@@ -1,9 +1,11 @@
 import mongoose, { type HydratedDocument, type Model, Schema, Types, model } from 'mongoose';
 import { z } from 'zod';
 import {
+  deviceCapabilityManifestReceiptSchema,
   deviceCompromiseReceiptSchema,
   deviceCredentialRevocationReceiptSchema,
   deviceCredentialRotationReceiptSchema,
+  type DeviceCapabilityManifestReceipt,
   type DeviceCompromiseReceipt,
   type DeviceCredentialRevocationReceipt,
   type DeviceCredentialRotationReceipt,
@@ -14,8 +16,18 @@ export const DEVICE_IDEMPOTENCY_OPERATIONS = [
   'deviceCredentialRevoke',
   'deviceCredentialRotate',
   'deviceCompromise',
+  'deviceCapabilityManifestConfirm',
 ] as const;
 export type DeviceIdempotencyOperation = (typeof DEVICE_IDEMPOTENCY_OPERATIONS)[number];
+
+const RECEIPT_OPERATION_BY_IDEMPOTENCY_OPERATION: Readonly<
+  Record<DeviceIdempotencyOperation, DeviceIdempotencyReceipt['operation']>
+> = Object.freeze({
+  deviceCredentialRevoke: 'CREDENTIAL_REVOCATION',
+  deviceCredentialRotate: 'CREDENTIAL_ROTATION',
+  deviceCompromise: 'DEVICE_COMPROMISE',
+  deviceCapabilityManifestConfirm: 'CAPABILITY_MANIFEST_ATTESTATION',
+});
 
 export const DEVICE_IDEMPOTENCY_HASH_VERSION = 'pichu-device-idempotency-v1' as const;
 export const DEVICE_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -27,10 +39,14 @@ export const deviceIdempotencyReceiptSchema = z.discriminatedUnion('operation', 
   deviceCredentialRevocationReceiptSchema,
   deviceCredentialRotationReceiptSchema,
   deviceCompromiseReceiptSchema,
+  deviceCapabilityManifestReceiptSchema,
 ]);
 
 export type DeviceIdempotencyReceipt =
-  DeviceCredentialRevocationReceipt | DeviceCredentialRotationReceipt | DeviceCompromiseReceipt;
+  | DeviceCredentialRevocationReceipt
+  | DeviceCredentialRotationReceipt
+  | DeviceCompromiseReceipt
+  | DeviceCapabilityManifestReceipt;
 
 /**
  * Append-only idempotency receipt record persisted inside the same MongoDB transaction as the
@@ -158,7 +174,8 @@ deviceIdempotencySchema.pre('save', function guardIdempotencySave() {
     !REQUEST_HASH_PATTERN.test(this.requestHash ?? '') ||
     !(this.createdAt instanceof Date) ||
     !(this.expiresAt instanceof Date) ||
-    this.expiresAt.getTime() <= this.createdAt.getTime()
+    this.expiresAt.getTime() <= this.createdAt.getTime() ||
+    RECEIPT_OPERATION_BY_IDEMPOTENCY_OPERATION[this.operationId] !== parsedReceipt.data.operation
   ) {
     throw new AppendOnlyIdempotencyRecordError('Invalid idempotency record invariant');
   }

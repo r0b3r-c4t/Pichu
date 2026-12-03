@@ -4,8 +4,13 @@ import swaggerUi from '@fastify/swagger-ui';
 import type { OpenAPIV3 } from 'openapi-types';
 import { z } from 'zod';
 import {
+  automationModuleDescriptorSchema,
   deviceDetailSchema,
   deviceStatusSchema,
+  internalModulePermissionBatchEvaluationRequestSchema,
+  internalModulePermissionBatchEvaluationResponseSchema,
+  internalModulePermissionEvaluationRequestSchema,
+  internalModulePermissionEvaluationResponseSchema,
   internalInvitationCreateRequestSchema,
   internalInvitationRevokeRequestSchema,
   internalMemberLeaveRequestSchema,
@@ -14,6 +19,8 @@ import {
   internalMemberTransitionRequestSchema,
   internalVehicleArchiveRequestSchema,
   internalVehicleCreateRequestSchema,
+  internalVehicleDeviceCapabilityChallengeRequestSchema,
+  internalVehicleDeviceCapabilityManifestConfirmRequestSchema,
   internalVehicleDeviceChallengeRequestSchema,
   internalVehicleDeviceCompromiseRequestSchema,
   internalVehicleDeviceCredentialRevokeRequestSchema,
@@ -31,6 +38,9 @@ import {
   membershipSchema,
   membershipStatusSchema,
   receivedInvitationViewSchema,
+  vehicleDeviceCapabilitiesResponseSchema,
+  vehicleDeviceCapabilityChallengeResponseSchema,
+  vehicleDeviceCapabilityManifestConfirmResponseSchema,
   vehicleDeviceChallengeResponseSchema,
   vehicleDeviceCompromiseResponseSchema,
   vehicleDeviceCredentialRevokeResponseSchema,
@@ -62,6 +72,22 @@ const document = {
       get: { summary: 'Consultar vehículo con permiso efectivo de lectura' },
       patch: { summary: 'Actualizar parcialmente un vehículo (solo propietario canónico)' },
       delete: { summary: 'Archivar lógicamente un vehículo (solo propietario canónico)' },
+    },
+    '/vehicles/{vehicleId}/automation/authorization/evaluate': {
+      post: {
+        summary: 'Evaluar permiso ONLINE de Automation sobre vehículo o módulo',
+        description:
+          'Operación interna pichu-s2s-v2 exclusiva para automation-service. Vehicle evalúa ' +
+          'membresía, rol y grants sin llamar de vuelta a Automation.',
+      },
+    },
+    '/vehicles/{vehicleId}/automation/authorization/evaluate-batch': {
+      post: {
+        summary: 'Evaluar permisos ONLINE sobre un lote de módulos',
+        description:
+          'Operación interna exclusiva para automation-service. Resuelve el sujeto una vez y ' +
+          'consulta como máximo una vez los AccessGrants MODULE efectivos.',
+      },
     },
     '/vehicles/{vehicleId}/invitations': {
       post: { summary: 'Crear invitación (propietario o delegado autorizado)' },
@@ -133,6 +159,22 @@ const document = {
           'Listar historial de revocaciones del dispositivo por keyset (solo OWNER canónico)',
       },
     },
+    '/vehicles/{vehicleId}/devices/{deviceId}/capabilities/challenge': {
+      post: {
+        summary:
+          'Emitir desafío pichu-device-capabilities-v1 con manifestSequence asignado (OWNER canónico)',
+      },
+    },
+    '/vehicles/{vehicleId}/devices/{deviceId}/capabilities': {
+      post: {
+        summary:
+          'Confirmar manifiesto de capacidades firmado con Ed25519 (OWNER canónico, idempotente)',
+      },
+      get: {
+        summary:
+          'Consultar evidencia viva de capacidades (misma visibilidad que el detalle del dispositivo)',
+      },
+    },
   },
 };
 
@@ -165,18 +207,21 @@ const vehicleTags = [
   { name: 'Invitations', description: 'Invitaciones' },
   { name: 'Members', description: 'Administración de membresías' },
   { name: 'Devices', description: 'Registro, enrolamiento, consulta y revocación de dispositivos' },
+  { name: 'Automation', description: 'Autorización interna de recursos de Automation' },
 ];
 (document as unknown as { tags: typeof vehicleTags }).tags = vehicleTags;
 for (const [path, operations] of Object.entries(paths)) {
   const tag = path.startsWith('/health')
     ? 'Health'
-    : path.includes('invitations')
-      ? 'Invitations'
-      : path.includes('/members')
-        ? 'Members'
-        : path.includes('/devices')
-          ? 'Devices'
-          : 'Vehicles';
+    : path.includes('/automation/')
+      ? 'Automation'
+      : path.includes('invitations')
+        ? 'Invitations'
+        : path.includes('/members')
+          ? 'Members'
+          : path.includes('/devices')
+            ? 'Devices'
+            : 'Vehicles';
   for (const operation of Object.values(operations)) operation.tags = [tag];
 }
 for (const operations of Object.values(paths))
@@ -280,6 +325,89 @@ paths['/vehicles/{vehicleId}'].delete.requestBody = jsonRequestBody(
   internalVehicleArchiveRequestSchema,
   { userId: '507f1f77bcf86cd799439011', reason: 'Vehicle sold' },
 );
+const automationAuthorizationPath = '/vehicles/{vehicleId}/automation/authorization/evaluate';
+const automationAuthorizationBatchPath =
+  '/vehicles/{vehicleId}/automation/authorization/evaluate-batch';
+const automationAuthorizationRequestSchema =
+  internalModulePermissionEvaluationRequestSchema.safeExtend({
+    moduleDescriptor: automationModuleDescriptorSchema.optional(),
+  });
+paths[automationAuthorizationPath].post.requestBody = jsonRequestBody(
+  automationAuthorizationRequestSchema,
+  {
+    vehicleId: vehicleExample.id,
+    userId: '507f1f77bcf86cd799439011',
+    permission: 'module:configure',
+    channel: 'ONLINE',
+    resource: {
+      type: 'MODULE',
+      moduleId: '507f1f77bcf86cd799439013',
+      isActive: true,
+    },
+    moduleDescriptor: {
+      moduleId: '507f1f77bcf86cd799439013',
+      vehicleId: vehicleExample.id,
+      deviceId: '507f1f77bcf86cd799439015',
+      kind: 'SUNROOF',
+      capabilityKey: 'sunroof.main',
+      status: 'ENABLED',
+    },
+  },
+);
+paths[automationAuthorizationPath].post.responses = {
+  200: result(
+    'Point-in-time authorization decision',
+    internalModulePermissionEvaluationResponseSchema,
+    { allowed: true, membershipId: '507f1f77bcf86cd799439016' },
+  ),
+  400: vehicleValidationError,
+  401: error,
+  503: domainError(
+    'Vehicle authorization store unavailable',
+    'SERVICE_UNAVAILABLE',
+    'Vehicle database unavailable',
+  ),
+};
+paths[automationAuthorizationBatchPath].post.requestBody = jsonRequestBody(
+  internalModulePermissionBatchEvaluationRequestSchema,
+  {
+    vehicleId: vehicleExample.id,
+    userId: '507f1f77bcf86cd799439011',
+    permission: 'module:read',
+    channel: 'ONLINE',
+    modules: [
+      {
+        moduleId: '507f1f77bcf86cd799439013',
+        isActive: true,
+        moduleDescriptor: {
+          moduleId: '507f1f77bcf86cd799439013',
+          vehicleId: vehicleExample.id,
+          deviceId: '507f1f77bcf86cd799439015',
+          kind: 'SUNROOF',
+          capabilityKey: 'sunroof.main',
+          status: 'ENABLED',
+        },
+      },
+    ],
+  },
+);
+paths[automationAuthorizationBatchPath].post.responses = {
+  200: result(
+    'Ordered point-in-time authorization decisions',
+    internalModulePermissionBatchEvaluationResponseSchema,
+    {
+      results: [
+        {
+          moduleId: '507f1f77bcf86cd799439013',
+          decision: { allowed: true, membershipId: '507f1f77bcf86cd799439016' },
+        },
+      ],
+    },
+  ),
+  400: vehicleValidationError,
+  401: error,
+  503: error,
+};
 paths['/vehicles'].get.parameters = [
   {
     name: 'userId',
@@ -1319,8 +1447,167 @@ paths[revocationsPath].get.responses = {
   503: upstreamUnavailable,
   504: upstreamTimeout,
 };
+
+const capabilityManifestExample = {
+  manifestSequence: 1,
+  protocolVersion: 1,
+  firmwareVersion: '1.0.0',
+  capabilities: [
+    {
+      capabilityKey: 'sunroof.main',
+      kind: 'SUNROOF' as const,
+      capabilityVersion: 1,
+      supportedConfigSchemaVersions: [1],
+      supportedActions: ['CLOSE' as const, 'OPEN' as const, 'STOP' as const],
+    },
+  ],
+};
+const capabilityChallengeId = '507f1f77bcf86cd799439031';
+const capabilitiesRecordExample = {
+  deviceId: deviceDetailExample.deviceId,
+  vehicleId: vehicleExample.id,
+  deviceStatus: 'ACTIVE' as const,
+  deviceOperational: true,
+  credential: {
+    credentialId: deviceDetailExample.credential.credentialId,
+    fingerprint: deviceDetailExample.credential.fingerprint,
+    status: 'ACTIVE' as const,
+    usable: true,
+  },
+  evidence: {
+    assurance: 'AUTHENTICATED_DEVICE_DECLARATION' as const,
+    status: 'VERIFIED' as const,
+    operational: true,
+    manifest: {
+      manifestId: '507f1f77bcf86cd799439032',
+      ...capabilityManifestExample,
+      credentialId: deviceDetailExample.credential.credentialId,
+      credentialFingerprint: deviceDetailExample.credential.fingerprint,
+      verifiedAt: '2026-11-26T12:08:00.000Z',
+      expiresAt: '2026-12-26T12:08:00.000Z',
+    },
+    invalidationReason: null,
+    invalidatedAt: null,
+    evaluatedAt: '2026-11-26T12:08:00.000Z',
+  },
+};
+
+const capabilityChallengePath = '/vehicles/{vehicleId}/devices/{deviceId}/capabilities/challenge';
+paths[capabilityChallengePath].post.requestBody = jsonRequestBody(
+  internalVehicleDeviceCapabilityChallengeRequestSchema,
+  { userId: actorUserIdExample },
+);
+paths[capabilityChallengePath].post.responses = {
+  201: result(
+    'Single-use capability challenge bound to the current credential and next manifestSequence',
+    vehicleDeviceCapabilityChallengeResponseSchema,
+    {
+      challengeId: capabilityChallengeId,
+      status: 'ACTIVE',
+      message: 'Device capability attestation challenge issued',
+      data: {
+        protocol: 'pichu-device-capabilities-v1',
+        challengeId: capabilityChallengeId,
+        deviceId: deviceDetailExample.deviceId,
+        vehicleId: vehicleExample.id,
+        actorUserId: actorUserIdExample,
+        actorMembershipId: membershipExample.membershipId,
+        credentialId: deviceDetailExample.credential.credentialId,
+        credentialFingerprint: deviceDetailExample.credential.fingerprint,
+        manifestSequence: 1,
+        challenge: deviceChallengeExample.challenge,
+        expiresAt: '2026-11-26T12:12:00.000Z',
+      },
+      requestId: 'request-1',
+    },
+  ),
+  400: vehicleValidationError,
+  401: error,
+  403: vehicleOwnerOnly,
+  404: deviceNotFound,
+  409: deviceConflict,
+  503: upstreamUnavailable,
+  504: upstreamTimeout,
+};
+
+const capabilitiesPath = '/vehicles/{vehicleId}/devices/{deviceId}/capabilities';
+paths[capabilitiesPath].post.parameters = [
+  ...(paths[capabilitiesPath].post.parameters as unknown[]),
+  idempotencyHeaderParam,
+];
+paths[capabilitiesPath].post.requestBody = jsonRequestBody(
+  internalVehicleDeviceCapabilityManifestConfirmRequestSchema,
+  {
+    userId: actorUserIdExample,
+    challengeId: capabilityChallengeId,
+    challenge: deviceChallengeExample.challenge,
+    manifest: capabilityManifestExample,
+    signature:
+      'pobMhCedEBz-1oaWKnuirWj96o5UNkmbADvBNgNkBiI-x3RD1u0PzJ-TVXsE1P0h4udxA0izS_3vUtn4DeYpDw',
+  },
+);
+paths[capabilitiesPath].post.responses = {
+  200: result(
+    'Signed manifest verified and made CURRENT (or immutable receipt replayed with live evidence)',
+    vehicleDeviceCapabilityManifestConfirmResponseSchema,
+    {
+      deviceId: deviceDetailExample.deviceId,
+      replayed: false,
+      receipt: {
+        operation: 'CAPABILITY_MANIFEST_ATTESTATION',
+        deviceId: deviceDetailExample.deviceId,
+        vehicleId: vehicleExample.id,
+        manifestId: capabilitiesRecordExample.evidence.manifest.manifestId,
+        challengeId: capabilityChallengeId,
+        ...capabilityManifestExample,
+        credentialId: deviceDetailExample.credential.credentialId,
+        credentialFingerprint: deviceDetailExample.credential.fingerprint,
+        supersededManifestId: null,
+        verifiedAt: '2026-11-26T12:08:00.000Z',
+        expiresAt: '2026-12-26T12:08:00.000Z',
+      },
+      currentDevice: {
+        ...deviceDetailExample,
+        status: 'ACTIVE',
+        operational: true,
+        linkedAt: '2026-11-26T12:02:00.000Z',
+      },
+      currentCapabilities: capabilitiesRecordExample,
+      message: 'Device capability manifest verified',
+      requestId: 'request-1',
+    },
+  ),
+  400: vehicleValidationError,
+  401: error,
+  403: vehicleOwnerOnly,
+  404: deviceNotFound,
+  409: idempotencyConflictError,
+  503: upstreamUnavailable,
+  504: upstreamTimeout,
+};
+paths[capabilitiesPath].get.parameters = [
+  ...(paths[capabilitiesPath].get.parameters as unknown[]),
+  userIdQuery,
+];
+paths[capabilitiesPath].get.responses = {
+  200: result(
+    'Live capability evidence; only VERIFIED (operational: true) is current operational evidence',
+    vehicleDeviceCapabilitiesResponseSchema,
+    { data: capabilitiesRecordExample, requestId: 'request-1' },
+  ),
+  400: vehicleValidationError,
+  401: error,
+  404: deviceNotFound,
+  503: upstreamUnavailable,
+  504: upstreamTimeout,
+};
 for (const [path, operations] of Object.entries(paths)) {
-  if (path.startsWith('/health')) continue;
+  if (
+    path.startsWith('/health') ||
+    path === automationAuthorizationPath ||
+    path === automationAuthorizationBatchPath
+  )
+    continue;
   for (const operation of Object.values(operations)) {
     const responses = operation.responses as Record<string, unknown>;
     responses['403'] = responses['403']

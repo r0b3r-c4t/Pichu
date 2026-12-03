@@ -64,22 +64,77 @@ test('hashes are versioned, domain-separated and order-independent', () => {
   assert.notEqual(first, automationRuleHash('sunroof.main', 1, { a: 1, b: 2 }));
 });
 
-test('production catalogs are empty and reject every configuration and rule', () => {
-  assert.equal(PRODUCTION_CONFIGURATION_CATALOG.size, 0);
-  assert.equal(PRODUCTION_RULE_CATALOG.size, 0);
+test('production catalogs approve SUNROOF configuration and scheduled close rules', () => {
+  assert.equal(PRODUCTION_CONFIGURATION_CATALOG.size, 1);
+  assert.equal(PRODUCTION_RULE_CATALOG.size, 1);
   assert.ok(Object.isFrozen(PRODUCTION_CONFIGURATION_CATALOG));
+  assert.match(
+    validateModuleConfiguration(PRODUCTION_CONFIGURATION_CATALOG, {
+      kind: 'SUNROOF',
+      capabilityKey: 'sunroof.main',
+      schemaVersion: 1,
+      parameters: {},
+    }).parametersHash,
+    /^sha256:/,
+  );
+  assert.doesNotThrow(() =>
+    validateModuleConfiguration(PRODUCTION_CONFIGURATION_CATALOG, {
+      kind: 'SUNROOF',
+      capabilityKey: 'sunroof.secondary',
+      schemaVersion: 1,
+      parameters: {},
+    }),
+  );
   assert.throws(
     () =>
       validateModuleConfiguration(PRODUCTION_CONFIGURATION_CATALOG, {
-        capabilityKey: TEST_CAPABILITY_KEY,
+        kind: 'SUNROOF',
+        capabilityKey: 'sunroof.main',
         schemaVersion: 1,
-        parameters: VALID_PARAMETERS,
+        parameters: { extra: true },
       }),
-    code('UNSUPPORTED_CONFIGURATION_SCHEMA'),
+    code('INVALID_CONFIGURATION'),
   );
   assert.throws(
     () => validateRuleDefinition(PRODUCTION_RULE_CATALOG, VALID_RULE_DEFINITION),
     code('UNSUPPORTED_RULE_DEFINITION'),
+  );
+  const scheduled = {
+    kind: 'SUNROOF_SCHEDULED_ACTION',
+    schemaVersion: 1,
+    spec: {
+      trigger: { kind: 'DAILY_TIME', localTime: '23:59', timeZone: 'America/Mexico_City' },
+      action: { kind: 'MODULE_ACTION', action: 'CLOSE' },
+    },
+  };
+  assert.match(
+    validateRuleDefinition(PRODUCTION_RULE_CATALOG, scheduled).definitionHash,
+    /^sha256:/,
+  );
+  for (const localTime of ['24:00', '9:00', '12:60']) {
+    assert.throws(
+      () =>
+        validateRuleDefinition(PRODUCTION_RULE_CATALOG, {
+          ...scheduled,
+          spec: { ...scheduled.spec, trigger: { ...scheduled.spec.trigger, localTime } },
+        }),
+      code('INVALID_RULE_DEFINITION'),
+    );
+  }
+  assert.throws(
+    () =>
+      validateRuleDefinition(PRODUCTION_RULE_CATALOG, {
+        ...scheduled,
+        spec: {
+          ...scheduled.spec,
+          trigger: { ...scheduled.spec.trigger, timeZone: 'US/Central' },
+        },
+      }),
+    code('INVALID_RULE_DEFINITION'),
+  );
+  assert.equal(
+    PRODUCTION_RULE_CATALOG.find('SUNROOF_SCHEDULED_ACTION', 1)?.executionSupported,
+    false,
   );
 });
 
@@ -95,7 +150,15 @@ test('non-empty catalogs cannot be created in production and only branded catalo
       /not approved for production/,
     );
     assert.throws(
-      () => createRuleCatalog([{ kind: 'X', schemaVersion: 1, spec: z.strictObject({}) }]),
+      () =>
+        createRuleCatalog([
+          {
+            kind: 'X',
+            schemaVersion: 1,
+            executionSupported: false,
+            spec: z.strictObject({}),
+          },
+        ]),
       /not approved for production/,
     );
     assert.equal(createConfigurationCatalog([]).size, 0);
@@ -120,10 +183,11 @@ test('catalogs and their entries cannot change after construction', () => {
   entries[0] = { capabilityKey: 'mutable.key', schemaVersion: 1, parameters: replacement };
   entries.push({ capabilityKey: 'mutable.key', schemaVersion: 2, parameters: replacement });
   assert.equal(catalog.size, 1);
-  assert.equal(catalog.find('mutable.key', 1)?.parameters, parameters);
-  assert.equal(catalog.find('mutable.key', 2), undefined);
+  const mutableIdentity = { kind: 'SUNROOF' as const, capabilityKey: 'mutable.key' };
+  assert.equal(catalog.find(mutableIdentity, 1)?.parameters, parameters);
+  assert.equal(catalog.find(mutableIdentity, 2), undefined);
 
-  const entry = catalog.find('mutable.key', 1);
+  const entry = catalog.find(mutableIdentity, 1);
   assert.ok(entry && Object.isFrozen(entry));
   for (const target of [catalog, PRODUCTION_CONFIGURATION_CATALOG, PRODUCTION_RULE_CATALOG]) {
     assert.ok(Object.isFrozen(target));
@@ -131,26 +195,25 @@ test('catalogs and their entries cannot change after construction', () => {
     assert.throws(() => Object.assign(target, { find: () => entry }), TypeError);
   }
   assert.throws(() => Object.assign(entry, { parameters: replacement }), TypeError);
-  assert.equal(PRODUCTION_CONFIGURATION_CATALOG.find('mutable.key', 1), undefined);
-  assert.equal(PRODUCTION_CONFIGURATION_CATALOG.size, 0);
+  assert.equal(PRODUCTION_CONFIGURATION_CATALOG.find(mutableIdentity, 1)?.kind, 'SUNROOF');
+  assert.equal(PRODUCTION_CONFIGURATION_CATALOG.size, 1);
 });
 
-test('production catalogs stay empty whatever NODE_ENV says at runtime', () => {
+test('production catalogs stay fixed whatever NODE_ENV says at runtime', () => {
   const previous = process.env.NODE_ENV;
   try {
     for (const environment of ['test', 'development', 'production', undefined]) {
       if (environment === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = environment;
-      assert.equal(PRODUCTION_CONFIGURATION_CATALOG.size, 0);
-      assert.equal(PRODUCTION_RULE_CATALOG.size, 0);
-      assert.throws(
-        () =>
-          validateModuleConfiguration(PRODUCTION_CONFIGURATION_CATALOG, {
-            capabilityKey: TEST_CAPABILITY_KEY,
-            schemaVersion: 1,
-            parameters: VALID_PARAMETERS,
-          }),
-        code('UNSUPPORTED_CONFIGURATION_SCHEMA'),
+      assert.equal(PRODUCTION_CONFIGURATION_CATALOG.size, 1);
+      assert.equal(PRODUCTION_RULE_CATALOG.size, 1);
+      assert.doesNotThrow(() =>
+        validateModuleConfiguration(PRODUCTION_CONFIGURATION_CATALOG, {
+          kind: 'SUNROOF',
+          capabilityKey: 'sunroof.main',
+          schemaVersion: 1,
+          parameters: {},
+        }),
       );
       assert.throws(
         () => validateRuleDefinition(PRODUCTION_RULE_CATALOG, VALID_RULE_DEFINITION),
@@ -163,7 +226,7 @@ test('production catalogs stay empty whatever NODE_ENV says at runtime', () => {
   }
 });
 
-test('source code builds only the empty production catalogs and never imports fixtures', async () => {
+test('source code keeps the approved production catalog isolated from fixtures', async () => {
   const sourceRoot = fileURLToPath(new URL('../src/', import.meta.url));
   const files = (await readdir(sourceRoot, { recursive: true })).filter((file) =>
     file.endsWith('.ts'),
@@ -173,15 +236,12 @@ test('source code builds only the empty production catalogs and never imports fi
   for (const file of files) {
     const source = await readFile(join(sourceRoot, file), 'utf8');
     assert.doesNotMatch(source, /from\s+'[^']*(?:\/test\/|fixtures)[^']*'/, file);
-    assert.doesNotMatch(source, /NOTIFY_ON_STATE|sunroof\.main/, file);
+    assert.doesNotMatch(source, /NOTIFY_ON_STATE/, file);
     for (const match of source.matchAll(/create(?:Configuration|Rule)Catalog\(([^)]*)\)/g)) {
       if (!source.slice(0, match.index).endsWith('function ')) constructions.push(match[0]);
     }
   }
-  assert.deepEqual(constructions.sort(), [
-    'createConfigurationCatalog([])',
-    'createRuleCatalog([])',
-  ]);
+  assert.equal(constructions.length, 1);
   const tsconfig = JSON.parse(
     await readFile(fileURLToPath(new URL('../tsconfig.json', import.meta.url)), 'utf8'),
   ) as { include?: string[] };
@@ -206,11 +266,36 @@ test('catalog construction rejects invalid or duplicate entries', () => {
       ]),
     /Duplicate/,
   );
-  assert.throws(() => createRuleCatalog([{ kind: 'lower', schemaVersion: 1, spec: parameters }]));
+  assert.throws(
+    () =>
+      createConfigurationCatalog([
+        { kind: 'SUNROOF', schemaVersion: 1, parameters },
+        { kind: 'SUNROOF', schemaVersion: 1, parameters },
+      ]),
+    /Duplicate/,
+  );
+  assert.throws(
+    () =>
+      createConfigurationCatalog([
+        {
+          kind: 'SUNROOF',
+          capabilityKey: 'sunroof.main',
+          schemaVersion: 1,
+          parameters,
+        } as unknown as ConfigurationSchemaEntry,
+      ]),
+    /exactly one/,
+  );
+  assert.throws(() =>
+    createRuleCatalog([
+      { kind: 'lower', schemaVersion: 1, executionSupported: false, spec: parameters },
+    ]),
+  );
 });
 
 test('configuration validation enforces schema, size, canonical form and safety denylist', () => {
   const valid = validateModuleConfiguration(TEST_CONFIGURATION_CATALOG, {
+    kind: 'SUNROOF',
     capabilityKey: TEST_CAPABILITY_KEY,
     schemaVersion: 1,
     parameters: VALID_PARAMETERS,
@@ -223,6 +308,7 @@ test('configuration validation enforces schema, size, canonical form and safety 
     (parameters: unknown, schemaVersion = 1) =>
     () =>
       validateModuleConfiguration(TEST_CONFIGURATION_CATALOG, {
+        kind: 'SUNROOF',
         capabilityKey: TEST_CAPABILITY_KEY,
         schemaVersion,
         parameters,
@@ -277,7 +363,12 @@ test('rule validation is discriminated by kind and version and rejects transform
     code('INVALID_RULE_DEFINITION'),
   );
   const stripping = createRuleCatalog([
-    { kind: 'STRIP', schemaVersion: 1, spec: z.object({ a: z.number() }) },
+    {
+      kind: 'STRIP',
+      schemaVersion: 1,
+      executionSupported: false,
+      spec: z.object({ a: z.number() }),
+    },
   ]);
   assert.throws(
     () =>

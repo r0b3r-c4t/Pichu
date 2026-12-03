@@ -6,6 +6,9 @@ import {
   requestIdSchema,
 } from './common.js';
 import {
+  deviceCapabilitiesRecordSchema,
+  deviceCapabilityChallengeSchema,
+  deviceCapabilityManifestReceiptSchema,
   deviceCompromiseReceiptSchema,
   deviceCredentialRevocationReceiptSchema,
   deviceCredentialRotationChallengeSchema,
@@ -612,3 +615,41 @@ export const vehicleDeviceCompromiseResponseSchema = z.strictObject({
   requestId: requestIdSchema,
 });
 export type VehicleDeviceCompromiseResponse = z.infer<typeof vehicleDeviceCompromiseResponseSchema>;
+
+/** Vehicle's public response after issuing a single-use capability attestation challenge. */
+export const vehicleDeviceCapabilityChallengeResponseSchema = z.strictObject({
+  challengeId: objectIdSchema,
+  status: z.literal('ACTIVE'),
+  message: z.string(),
+  data: deviceCapabilityChallengeSchema,
+  requestId: requestIdSchema,
+});
+export type VehicleDeviceCapabilityChallengeResponse = z.infer<
+  typeof vehicleDeviceCapabilityChallengeResponseSchema
+>;
+
+/**
+ * Vehicle's public response after confirming a signed capability manifest (or idempotent replay).
+ * `receipt` is the immutable historical outcome; only `currentCapabilities` reflects live evidence.
+ */
+export const vehicleDeviceCapabilityManifestConfirmResponseSchema = z.strictObject({
+  deviceId: objectIdSchema,
+  replayed: z.boolean(),
+  receipt: deviceCapabilityManifestReceiptSchema,
+  currentDevice: deviceDetailSchema,
+  currentCapabilities: deviceCapabilitiesRecordSchema,
+  message: z.string(),
+  requestId: requestIdSchema,
+});
+export type VehicleDeviceCapabilityManifestConfirmResponse = z.infer<
+  typeof vehicleDeviceCapabilityManifestConfirmResponseSchema
+>;
+
+/** Vehicle's public live capability evidence view. */
+export const vehicleDeviceCapabilitiesResponseSchema = z.strictObject({
+  data: deviceCapabilitiesRecordSchema,
+  requestId: requestIdSchema,
+});
+export type VehicleDeviceCapabilitiesResponse = z.infer<
+  typeof vehicleDeviceCapabilitiesResponseSchema
+>;

@@ -1,10 +1,12 @@
 import {
   AUTOMATION_DOMAIN_MODELS,
   AUTOMATION_FOUNDATION_MIGRATION_ID,
+  AUTOMATION_HTTP_MIGRATION_ID,
   AUTOMATION_MIGRATION_COLLECTION,
   CRITICAL_INDEXES,
   findCriticalAutomationIndexIssues,
   isAutomationFoundationMigrationRecorded,
+  isAutomationHttpMigrationRecorded,
   listCollectionIndexes,
   NO_TTL_COLLECTIONS,
   type ExpectedIndex,
@@ -158,6 +160,9 @@ export async function applyAutomationMigration(
       ...(index.partialFilterExpression
         ? { partialFilterExpression: index.partialFilterExpression }
         : {}),
+      ...(index.expireAfterSeconds !== undefined
+        ? { expireAfterSeconds: index.expireAfterSeconds }
+        : {}),
     });
   }
   const issues = await findCriticalAutomationIndexIssues(db);
@@ -165,6 +170,42 @@ export async function applyAutomationMigration(
   if (report.migrationRecorded) return { applied: false, report };
   await recordMigration(db, now);
   return { applied: true, report };
+}
+
+/**
+ * Additive TKT-019.2 migration. It never rewrites TKT-018 or drops an existing index.
+ * The marker is recorded only after exact critical-index verification succeeds.
+ */
+export async function applyAutomationHttpMigration(
+  db: MongoDb,
+  now = new Date(),
+): Promise<boolean> {
+  if (await isAutomationHttpMigrationRecorded(db)) return false;
+  const idempotency = CRITICAL_INDEXES.find(
+    ({ collection }) => collection === 'automation_idempotency_records',
+  );
+  if (!idempotency) throw new AutomationMigrationBlockedError(['Missing idempotency index plan']);
+  for (const index of idempotency.indexes) {
+    const actual = await listCollectionIndexes(db, idempotency.collection);
+    const byName = actual.find((candidate) => candidate.name === index.name);
+    if (!byName) {
+      await db.collection(idempotency.collection).createIndex(index.key, {
+        name: index.name,
+        ...(index.unique ? { unique: true } : {}),
+        ...(index.expireAfterSeconds !== undefined
+          ? { expireAfterSeconds: index.expireAfterSeconds }
+          : {}),
+      });
+    }
+  }
+  const issues = (await findCriticalAutomationIndexIssues(db)).filter((issue) =>
+    issue.includes('automation_idempotency_records'),
+  );
+  if (issues.length) throw new AutomationMigrationBlockedError(issues);
+  await db
+    .collection<{ _id: string; appliedAt: Date; ticket: string }>(AUTOMATION_MIGRATION_COLLECTION)
+    .insertOne({ _id: AUTOMATION_HTTP_MIGRATION_ID, appliedAt: now, ticket: 'TKT-019.2' });
+  return true;
 }
 
 /** Development bootstrap helper: records the marker only when nothing remains to migrate. */
