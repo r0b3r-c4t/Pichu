@@ -19,7 +19,10 @@
     "migrate:automation-http:postflight": "node --env-file=.env --import tsx src/scripts/automation-http-migration.ts --postflight",
     "migrate:automation-rules:preflight": "node --env-file=.env --import tsx src/scripts/automation-rule-migration.ts --preflight",
     "migrate:automation-rules": "node --env-file=.env --import tsx src/scripts/automation-rule-migration.ts --apply",
-    "migrate:automation-rules:postflight": "node --env-file=.env --import tsx src/scripts/automation-rule-migration.ts --postflight"
+    "migrate:automation-rules:postflight": "node --env-file=.env --import tsx src/scripts/automation-rule-migration.ts --postflight",
+    "migrate:automation-reported-state:preflight": "node --env-file=.env --import tsx src/scripts/automation-reported-state-migration.ts --preflight",
+    "migrate:automation-reported-state": "node --env-file=.env --import tsx src/scripts/automation-reported-state-migration.ts --apply",
+    "migrate:automation-reported-state:postflight": "node --env-file=.env --import tsx src/scripts/automation-reported-state-migration.ts --postflight"
   },
   "dependencies": {
     "@pichu/contracts": "workspace:*",

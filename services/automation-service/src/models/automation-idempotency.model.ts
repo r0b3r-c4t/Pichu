@@ -12,6 +12,7 @@ export const AUTOMATION_IDEMPOTENCY_OPERATIONS = [
   'ruleEnable',
   'ruleDisable',
   'ruleArchive',
+  'reportedStateAccept',
 ] as const;
 export type AutomationIdempotencyOperation = (typeof AUTOMATION_IDEMPOTENCY_OPERATIONS)[number];
 export const AUTOMATION_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;

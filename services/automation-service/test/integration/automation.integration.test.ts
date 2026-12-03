@@ -12,6 +12,11 @@ import {
   preflightAutomationRuleMigration,
 } from '../../src/database/automation-rule-migration.js';
 import {
+  applyAutomationReportedStateMigration,
+  postflightAutomationReportedStateMigration,
+  preflightAutomationReportedStateMigration,
+} from '../../src/database/reported-state-migration.js';
+import {
   assertAutomationDatabaseReady,
   AUTOMATION_DOMAIN_MODELS,
   AUTOMATION_FOUNDATION_MIGRATION_ID,
@@ -136,7 +141,7 @@ test('fresh database is unready until the explicit migration applies; apply is i
   const preflight = await preflightAutomationMigration(db());
   assert.equal(preflight.canMigrateSafely, true);
   assert.equal(preflight.migrationRecorded, false);
-  assert.equal(preflight.missingIndexes.length, 17);
+  assert.equal(preflight.missingIndexes.length, 22);
   assert.equal(
     (await db().listCollections({}, { nameOnly: true }).toArray()).length,
     0,
@@ -172,6 +177,18 @@ test('fresh database is unready until the explicit migration applies; apply is i
   assert.equal((await applyAutomationRuleMigration(db())).applied, true);
   assert.equal((await applyAutomationRuleMigration(db())).applied, false);
   assert.deepEqual(await postflightAutomationRuleMigration(db()), {
+    ready: true,
+    migrationRecorded: true,
+    issues: [],
+  });
+  await assert.rejects(
+    assertAutomationDatabaseReady(),
+    /reported state migration has not been applied/,
+  );
+  assert.equal((await preflightAutomationReportedStateMigration(db())).canMigrateSafely, true);
+  assert.equal((await applyAutomationReportedStateMigration(db())).applied, true);
+  assert.equal((await applyAutomationReportedStateMigration(db())).applied, false);
+  assert.deepEqual(await postflightAutomationReportedStateMigration(db()), {
     ready: true,
     migrationRecorded: true,
     issues: [],
@@ -244,6 +261,7 @@ test('readiness rejects missing and altered indexes; migration never drops them'
 test('TTL indexes on durable collections are illegal', async () => {
   for (const collection of [
     'reported_states',
+    'automation_report_dedupe',
     'vehicle_modules',
     'automation_concurrency_barriers',
     AUTOMATION_MIGRATION_COLLECTION,
@@ -269,6 +287,7 @@ test('migration blocks on unverified pre-existing documents when no marker exist
   assert.equal((await applyAutomationMigration(db())).applied, true);
   assert.equal(await applyAutomationHttpMigration(db()), true);
   assert.equal((await applyAutomationRuleMigration(db())).applied, true);
+  assert.equal((await applyAutomationReportedStateMigration(db())).applied, true);
   await assertAutomationDatabaseReady();
 });
 
@@ -1414,28 +1433,31 @@ function reportedStateFor(module: {
     moduleId: module._id,
     vehicleId: module.vehicleId,
     deviceId: module.deviceId,
-    quality: 'MEASURED' as const,
-    value: { position: 'CLOSED' },
-    observationSource: 'DEVICE_SENSOR' as const,
+    schemaKind: 'SUNROOF_STATE',
+    schemaVersion: 1,
+    quality: 'ESTIMATED' as const,
+    value: { motion: 'STOPPED', position: 'UNKNOWN', faultCode: 'NONE' },
+    observationSource: 'DEVICE_INFERENCE' as const,
     observedAt: new Date(Date.now() - 1_000),
     observationTimeTrust: 'UNTRUSTED' as const,
     receivedAt: new Date(),
     emitter: {
       type: 'DEVICE' as const,
       deviceId: module.deviceId,
-      credentialId: null,
-      keyId: null,
+      credentialId: id(),
+      credentialFingerprint: `sha256:${'a'.repeat(64)}`,
     },
     transport: { channel: 'PHONE_RELAY_LOCAL_WIFI' as const, relayUserId: id() },
     reportId: 'r-1',
     bootId: 'b-7f3a',
+    bootCounter: 1,
     sequence: 12,
     commandId: null,
     appliedConfigurationVersion: null,
   };
 }
 
-test('reported state: no Mongoose creation path exists, in or out of a transaction', async () => {
+test('reported state: no unbranded Mongoose creation path exists, in or out of a transaction', async () => {
   const module = await createModule();
   const base = reportedStateFor(module);
   const byModule = { moduleId: module._id };
@@ -1471,7 +1493,7 @@ test('reported state: no Mongoose creation path exists, in or out of a transacti
   assert.equal((await rawModule(module._id))?.revision, 0);
 });
 
-test('reported state creation cannot race retirement in either order', async () => {
+test('unbranded reported state creation fails whatever the retirement order (ingestion races are in reported-state.integration)', async () => {
   const first = await createModule();
   await retireVehicleModule({
     moduleId: first._id,
@@ -1523,7 +1545,7 @@ test('reported state storage: unique per module, no mutation path, freshness on 
   const module = await createModule();
   const base = reportedStateFor(module);
   const states = db().collection('reported_states');
-  // Test-only seeding through the raw driver: no production write path exists in TKT-018.
+  // Test-only seeding through the raw driver: only the TKT-021 ingestion service writes through Mongoose.
   const inserted = await states.insertOne({
     ...base,
     createdAt: new Date(),
@@ -1684,6 +1706,7 @@ test('the real server starts on the migrated replica set and never logs credenti
       '/vehicles/{vehicleId}/modules/{moduleId}/configurations/{version}',
       '/vehicles/{vehicleId}/modules/{moduleId}/disable',
       '/vehicles/{vehicleId}/modules/{moduleId}/enable',
+      '/vehicles/{vehicleId}/modules/{moduleId}/reported-state',
       '/vehicles/{vehicleId}/modules/{moduleId}/rules',
       '/vehicles/{vehicleId}/modules/{moduleId}/rules/families/{ruleFamilyId}/history',
       '/vehicles/{vehicleId}/modules/{moduleId}/rules/{ruleId}',

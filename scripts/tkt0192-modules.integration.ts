@@ -470,6 +470,15 @@ async function main(): Promise<void> {
       '--postflight',
       automationEnv,
     );
+    // Automation readiness also requires the TKT-021 reported-state migration marker.
+    for (const flag of ['--preflight', '--apply', '--postflight'] as const) {
+      await runMigration(
+        automationCwd,
+        'src/scripts/automation-reported-state-migration.ts',
+        flag,
+        automationEnv,
+      );
+    }
 
     const identityChild = startProcess(
       'identity-service',

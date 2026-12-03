@@ -96,6 +96,11 @@ import {
   moduleMetadataUpdateRequestSchema,
   moduleParamsSchema,
   moduleRetireRequestSchema,
+  reportedStateParamsSchema,
+  reportedStateReadQuerySchema,
+  reportedStateReadResponseSchema,
+  reportedStateSubmitRequestSchema,
+  reportedStateSubmitResponseSchema,
   receivedInvitationListResponseSchema,
   vehicleInvitationListResponseSchema,
   vehicleArchiveResponseSchema,
@@ -2277,6 +2282,90 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
           'DELETE',
           `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/rules/${params.data.ruleId}`,
           body.data,
+        );
+      },
+    });
+
+    // TKT-021: reported operational state. The value schema is a `z.custom` canonical-JSON
+    // predicate, so JSON Schema renders it open; the handlers re-validate with the Zod contracts.
+    const reportedStateBase = '/api/vehicles/:vehicleId/modules/:moduleId/reported-state';
+    const reportedStateSubmitResponse = jsonSchema(reportedStateSubmitResponseSchema, {
+      unrepresentableAsAny: true,
+    });
+
+    app.post<{ Params: { vehicleId: string; moduleId: string } }>(reportedStateBase, {
+      schema: {
+        tags: ['Automation'],
+        summary: 'Submit a device-signed reported state (relayed by the phone)',
+        description:
+          'Requires OWNER or module:configure (module:actuate is not enough: reporting is not ' +
+          'actuation). The Ed25519 signature covers the report; the phone only relays it and ' +
+          'the user identity comes from the verified JWT, never from the body. ' +
+          'Outcomes: ACCEPTED (201), REPLAY, NO_CHANGE or STALE_REPORT (200). The production ' +
+          'catalog accepts SUNROOF_STATE v1 only as ESTIMATED (device inference) or UNKNOWN. ' +
+          'It never writes applied configuration and never actuates the vehicle.',
+        security: [{ bearerAuth: [] }],
+        headers: moduleMutationHeaders,
+        params: jsonSchema(reportedStateParamsSchema),
+        body: jsonSchema(reportedStateSubmitRequestSchema, { unrepresentableAsAny: true }),
+        response: {
+          ...vehicleCommonErrors,
+          200: reportedStateSubmitResponse,
+          201: reportedStateSubmitResponse,
+          409: vehicleErrorResponseWithExample(
+            'SEQUENCE_CONFLICT',
+            'Boot, sequence or reportId conflict; retired module; Device rejected the credential or evidence',
+          ),
+          422: vehicleErrorResponseWithExample(
+            'UNSUPPORTED_REPORTED_STATE',
+            'Reported state schema, quality or time trust not approved',
+          ),
+        },
+      },
+      handler: async (request, reply) => {
+        const params = reportedStateParamsSchema.safeParse(request.params);
+        const body = reportedStateSubmitRequestSchema.safeParse(request.body);
+        if (!params.success || !body.success || !validModuleMutation(request))
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid reported state request or Idempotency-Key',
+          });
+        return proxyAutomation(
+          request,
+          reply,
+          'POST',
+          `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/reported-state`,
+          body.data,
+        );
+      },
+    });
+
+    app.get<{ Params: { vehicleId: string; moduleId: string } }>(reportedStateBase, {
+      schema: {
+        tags: ['Automation'],
+        summary: 'Read the last reported state with derived freshness and evidence validity',
+        description:
+          'Requires OWNER or module:read. The stored state is the last accepted device ' +
+          'declaration; freshness and current evidence validity are derived at read time and ' +
+          'returned separately. Only a fresh MEASURED observation confirms the physical state.',
+        security: [{ bearerAuth: [] }],
+        params: jsonSchema(reportedStateParamsSchema),
+        response: {
+          ...vehicleCommonErrors,
+          200: jsonSchema(reportedStateReadResponseSchema, { unrepresentableAsAny: true }),
+        },
+      },
+      handler: async (request, reply) => {
+        const params = reportedStateParamsSchema.safeParse(request.params);
+        if (!params.success || !reportedStateReadQuerySchema.safeParse(request.query).success)
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            message: 'Invalid reported state read request',
+          });
+        const userId = extractUserId(request.headers.authorization, env.JWT_SECRET, env);
+        return proxyAutomation(
+          request,
+          reply,
+          'GET',
+          `/vehicles/${params.data.vehicleId}/modules/${params.data.moduleId}/reported-state?userId=${userId ?? ''}`,
         );
       },
     });

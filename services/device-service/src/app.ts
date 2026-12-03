@@ -18,6 +18,7 @@ import {
   internalDeviceMetadataUpdateRequestSchema,
   internalDeviceRevocationCollectionQuerySchema,
   internalDeviceRevokeRequestSchema,
+  internalDeviceStateReportVerifyRequestSchema,
   vehicleDeviceParamsSchema,
   vehicleParamsSchema,
 } from '@pichu/contracts';
@@ -46,6 +47,7 @@ import {
   listInternalVehicleDevices,
 } from './services/device-query.service.js';
 import { registerDevice } from './services/device-registration.service.js';
+import { verifyDeviceStateReport } from './services/device-state-report.service.js';
 import {
   compromiseDeviceWithIdempotency,
   listInternalDeviceRevocations,
@@ -121,6 +123,8 @@ function handleDomainError(request: FastifyRequest, reply: FastifyReply, error: 
         'INVALID_CAPABILITY_MANIFEST',
         'Invalid capability manifest',
       );
+    case 'INVALID_STATE_REPORT':
+      return sendError(request, reply, 400, 'INVALID_STATE_REPORT', 'Invalid state report');
     case 'INVALID_REVOCATION_REQUEST':
       return sendError(
         request,
@@ -163,6 +167,8 @@ function handleDomainError(request: FastifyRequest, reply: FastifyReply, error: 
     case 'DEVICE_NOT_LINKABLE':
     case 'DEVICE_NOT_ROTATABLE':
     case 'DEVICE_NOT_ATTESTABLE':
+    case 'DEVICE_NOT_OPERATIONAL':
+    case 'CAPABILITY_EVIDENCE_UNAVAILABLE':
     case 'INVALID_MANIFEST_SEQUENCE':
     case 'UNVERIFIABLE_ENROLLMENT_CONTEXT':
     case 'INVALID_CHALLENGE':
@@ -768,6 +774,39 @@ export function createApp(dependencies: DeviceAppDependencies = {}): FastifyInst
         }
       },
     );
+
+    /**
+     * Read-only verification of a device-signed state report for automation-service. Never
+     * updates `lastSeenAt`; the result is point-in-time (see `verifyDeviceStateReport` TOCTOU).
+     */
+    scope.post<{ Params: { vehicleId: string; deviceId: string } }>(
+      '/internal/vehicles/:vehicleId/devices/:deviceId/state-reports/verify',
+      { config: { internalOperation: 'deviceStateReportVerify' } },
+      async (request, reply) => {
+        const params = vehicleDeviceParamsSchema.safeParse(request.params);
+        const query = emptyQuerySchema.safeParse(request.query);
+        const body = internalDeviceStateReportVerifyRequestSchema.safeParse(request.body);
+        if (!params.success || !query.success || !body.success) {
+          return sendError(
+            request,
+            reply,
+            400,
+            'VALIDATION_ERROR',
+            'Invalid state report verification request',
+          );
+        }
+        try {
+          const result = await verifyDeviceStateReport({
+            vehicleId: params.data.vehicleId,
+            deviceId: params.data.deviceId,
+            request: body.data,
+          });
+          return reply.code(200).send(result);
+        } catch (error) {
+          return handleDomainError(request, reply, error);
+        }
+      },
+    );
   };
 
   if (dependencies.internalAuth) {
@@ -857,6 +896,11 @@ export function createApp(dependencies: DeviceAppDependencies = {}): FastifyInst
         deviceCapabilitiesBatchRead: {
           method: 'POST',
           route: '/internal/vehicles/:vehicleId/devices/capabilities-batch',
+          senders: ['automation-service'],
+        },
+        deviceStateReportVerify: {
+          method: 'POST',
+          route: '/internal/vehicles/:vehicleId/devices/:deviceId/state-reports/verify',
           senders: ['automation-service'],
         },
       },

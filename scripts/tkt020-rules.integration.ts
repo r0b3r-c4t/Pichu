@@ -522,6 +522,20 @@ async function main(): Promise<void> {
       '--postflight',
       automationEnv,
     );
+    // Rules alone no longer make Automation ready: TKT-021 reported-state migration is required.
+    assert.equal(
+      await readinessStatus(readyUrl, caCert),
+      503,
+      'Automation must stay unready until the reported-state migration is applied',
+    );
+    for (const flag of ['--preflight', '--apply', '--postflight'] as const) {
+      await runMigration(
+        automationCwd,
+        'src/scripts/automation-reported-state-migration.ts',
+        flag,
+        automationEnv,
+      );
+    }
     await waitHttps(readyUrl, automationChild, caCert);
 
     const gatewayEnv = {
@@ -990,7 +1004,7 @@ async function main(): Promise<void> {
     assert.equal(moduleAfter?.desiredOperationalState, null);
 
     console.log(
-      'TKT-020 real services: PASS (Identity, Vehicle, Device, Automation y Gateway reales; MongoDB 8 autenticado replica set; TLS/HMAC v2; migraciones foundation/http/rules; reglas SUNROOF_SCHEDULED_ACTION; idempotencia; autorización; aislamiento; historial; EXECUTION_UNAVAILABLE; sin ReportedState ni appliedConfiguration ni desiredOperationalState)',
+      'TKT-020 real services: PASS (Identity, Vehicle, Device, Automation y Gateway reales; MongoDB 8 autenticado replica set; TLS/HMAC v2; migraciones foundation/http/rules/reported-state; reglas SUNROOF_SCHEDULED_ACTION; idempotencia; autorización; aislamiento; historial; EXECUTION_UNAVAILABLE; sin ReportedState ni appliedConfiguration ni desiredOperationalState)',
     );
   } finally {
     await mongoClient?.close().catch(() => undefined);

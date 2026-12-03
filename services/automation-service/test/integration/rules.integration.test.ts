@@ -14,6 +14,7 @@ import {
   postflightAutomationRuleMigration,
   preflightAutomationRuleMigration,
 } from '../../src/database/automation-rule-migration.js';
+import { applyAutomationReportedStateMigration } from '../../src/database/reported-state-migration.js';
 import {
   AUTOMATION_DOMAIN_MODELS,
   AUTOMATION_MIGRATION_COLLECTION,
@@ -276,6 +277,9 @@ function capability(vehicleId: string, deviceId: string): DeviceCapabilitiesReco
 }
 
 const deviceClient: AutomationDeviceClient = {
+  async verifyStateReport() {
+    throw new Error('Rule tests never verify state reports');
+  },
   async getCapabilities(vehicleId, deviceId) {
     return capability(vehicleId, deviceId);
   },
@@ -450,6 +454,7 @@ before(async () => {
   await applyAutomationMigration(db());
   await applyAutomationHttpMigration(db());
   await applyAutomationRuleMigration(db());
+  await applyAutomationReportedStateMigration(db());
 });
 
 after(async () => {

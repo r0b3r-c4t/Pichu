@@ -86,6 +86,12 @@ const document = {
           'Consultar evidencia de capacidades de hasta 50 dispositivos del vehículo sin N+1 (automation-service HMAC, solo lectura)',
       },
     },
+    '/internal/vehicles/{vehicleId}/devices/{deviceId}/state-reports/verify': {
+      post: {
+        summary:
+          'Verificar un reporte de estado pichu-device-state-report-v1 firmado con Ed25519 (automation-service HMAC, solo lectura, resultado puntual sin TOCTOU garantizado)',
+      },
+    },
   },
 };
 
@@ -237,6 +243,35 @@ const requestExamples: Array<{ path: string; method: 'post' | 'patch'; example: 
     method: 'post',
     example: { deviceIds: ['507f1f77bcf86cd799439015', '507f1f77bcf86cd799439016'] },
   },
+  {
+    path: '/internal/vehicles/{vehicleId}/devices/{deviceId}/state-reports/verify',
+    method: 'post',
+    example: {
+      envelope: {
+        deviceId: '507f1f77bcf86cd799439015',
+        vehicleId: '507f1f77bcf86cd799439011',
+        moduleId: '507f1f77bcf86cd799439021',
+        credentialId: '507f1f77bcf86cd799439017',
+        credentialFingerprint: `sha256:${'0'.repeat(64)}`,
+        reportId: 'report-0001',
+        bootId: 'boot-0001',
+        bootCounter: 1,
+        sequence: 0,
+        schemaKind: 'SUNROOF_POSITION',
+        schemaVersion: 1,
+        quality: 'UNKNOWN',
+        observationSource: 'NONE',
+        observationTimeTrust: 'UNAVAILABLE',
+        observedAt: null,
+        appliedConfigurationVersion: null,
+        commandId: null,
+        value: null,
+        signature:
+          'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      },
+      expectedCapability: { capabilityKey: 'sunroof.main', kind: 'SUNROOF' },
+    },
+  },
 ];
 
 const paths = document.paths as unknown as Record<string, Record<string, Record<string, unknown>>>;
@@ -246,7 +281,7 @@ const deviceTags = [
     name: 'Internal device operations',
     description:
       'Operaciones internas para vehicle-service autenticado por HMAC v2; automation-service ' +
-      'solo puede leer evidencia de capacidades',
+      'solo puede leer evidencia de capacidades y verificar reportes de estado firmados',
   },
 ];
 (document as unknown as { tags: typeof deviceTags }).tags = deviceTags;

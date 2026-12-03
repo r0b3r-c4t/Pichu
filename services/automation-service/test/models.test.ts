@@ -6,6 +6,10 @@ import { AUTOMATION_DOMAIN_MODELS, CRITICAL_INDEXES } from '../src/database/boot
 import { REPORTED_STATE_VALUE_MAX_BYTES } from '../src/models/automation-constants.js';
 import { AutomationRuleModel } from '../src/models/automation-rule.model.js';
 import { ModuleConfigurationModel } from '../src/models/module-configuration.model.js';
+import {
+  authorizeReportedStateIngestionWrite,
+  isAuthorizedReportedStateIngestionWrite,
+} from '../src/models/reported-state-write-authority.js';
 import { ReportedStateModel } from '../src/models/reported-state.model.js';
 import { VehicleModuleModel } from '../src/models/vehicle-module.model.js';
 import { AutomationWriteProtectionError } from '../src/models/write-guards.js';
@@ -37,7 +41,13 @@ test('schema indexes match the exact critical index specification', () => {
   }
   assert.deepEqual(
     AUTOMATION_DOMAIN_MODELS.map((model) => model.collection.name),
-    ['vehicle_modules', 'module_configurations', 'automation_rules', 'reported_states'],
+    [
+      'vehicle_modules',
+      'module_configurations',
+      'automation_rules',
+      'reported_states',
+      'automation_report_dedupe',
+    ],
   );
 });
 
@@ -302,6 +312,8 @@ test('automation rules enforce definitions, hashes, statuses and archive audit',
   }
 });
 
+const FINGERPRINT = `sha256:${'a'.repeat(64)}`;
+
 function newReportedState(overrides: Record<string, unknown> = {}) {
   const deviceId = id();
   return new ReportedStateModel({
@@ -314,10 +326,18 @@ function newReportedState(overrides: Record<string, unknown> = {}) {
     observedAt: new Date(),
     observationTimeTrust: 'TRUSTED',
     receivedAt: new Date(),
-    emitter: { type: 'DEVICE', deviceId, credentialId: id(), keyId: 'key-1' },
+    schemaKind: 'SUNROOF_STATE',
+    schemaVersion: 1,
+    emitter: {
+      type: 'DEVICE',
+      deviceId,
+      credentialId: id(),
+      credentialFingerprint: FINGERPRINT,
+    },
     transport: { channel: 'PHONE_RELAY_BLE', relayUserId: id() },
     reportId: 'report-1',
     bootId: 'boot-a1',
+    bootCounter: 1,
     sequence: 0,
     ...overrides,
   });
@@ -350,10 +370,25 @@ test('reported state separates quality, source, time trust, emitter and transpor
   await invalid(newReportedState({ observationTimeTrust: 'UNAVAILABLE' }), /observedAt/);
   await invalid(
     newReportedState({
-      emitter: { type: 'DEVICE', deviceId: id(), credentialId: null, keyId: null },
+      emitter: {
+        type: 'DEVICE',
+        deviceId: id(),
+        credentialId: id(),
+        credentialFingerprint: FINGERPRINT,
+      },
     }),
     /module device/,
   );
+  await invalid(
+    newReportedState({
+      emitter: { type: 'DEVICE', deviceId: id(), credentialId: null, credentialFingerprint: null },
+    }),
+    /emitter|credential/i,
+  );
+  await invalid(newReportedState({ schemaKind: 'sunroof' }), /schemaKind/);
+  await invalid(newReportedState({ schemaVersion: 0 }), /schemaVersion/);
+  await invalid(newReportedState({ bootCounter: 0 }), /bootCounter/);
+  await invalid(newReportedState({ commandId: 'NONE' }), /commandId/);
   await invalid(
     newReportedState({ transport: { channel: 'CLOUD', relayUserId: id() } }),
     /channel|Transport/,
@@ -380,9 +415,15 @@ test('reported state separates quality, source, time trust, emitter and transpor
   }
 });
 
-test('valid reported states cannot be created through any Mongoose save path in TKT-018', async () => {
+test('valid reported states are created only by the branded ingestion save inside a transaction', async () => {
   await newReportedState().validate();
   await assert.rejects(newReportedState().save(), AutomationWriteProtectionError);
+  const branded = newReportedState();
+  authorizeReportedStateIngestionWrite(branded);
+  assert.equal(isAuthorizedReportedStateIngestionWrite(branded), true);
+  // Even branded, a save outside a session (and thus outside the retirement barrier) is refused.
+  await assert.rejects(branded.save(), AutomationWriteProtectionError);
+  assert.equal(isAuthorizedReportedStateIngestionWrite(newReportedState()), false);
   await assert.rejects(
     newReportedState().save({ validateBeforeSave: false }),
     AutomationWriteProtectionError,
@@ -391,6 +432,50 @@ test('valid reported states cannot be created through any Mongoose save path in 
     ReportedStateModel.insertOne(newReportedState().toObject()),
     AutomationWriteProtectionError,
   );
+});
+
+test('production never persists MEASURED observations or a TRUSTED observation time, whatever the catalog says', async () => {
+  const previous = process.env.NODE_ENV;
+  try {
+    // Outside production the model admits them (the catalog is the first line of defense).
+    delete process.env.NODE_ENV;
+    await newReportedState().validate();
+    process.env.NODE_ENV = 'production';
+    const blocked = /blocked in production/;
+    await invalid(newReportedState(), blocked);
+    await invalid(
+      newReportedState({
+        quality: 'ESTIMATED',
+        observationSource: 'DEVICE_INFERENCE',
+        observationTimeTrust: 'TRUSTED',
+      }),
+      blocked,
+    );
+    await invalid(
+      newReportedState({
+        quality: 'MEASURED',
+        observationSource: 'DEVICE_SENSOR',
+        observationTimeTrust: 'UNTRUSTED',
+      }),
+      blocked,
+    );
+    // The approved shapes keep validating.
+    await newReportedState({
+      quality: 'ESTIMATED',
+      observationSource: 'DEVICE_INFERENCE',
+      observationTimeTrust: 'UNTRUSTED',
+    }).validate();
+    await newReportedState({
+      quality: 'UNKNOWN',
+      value: null,
+      observationSource: 'NONE',
+      observedAt: null,
+      observationTimeTrust: 'UNAVAILABLE',
+    }).validate();
+  } finally {
+    if (previous === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previous;
+  }
 });
 
 test('stale is never a persisted reported state field', () => {

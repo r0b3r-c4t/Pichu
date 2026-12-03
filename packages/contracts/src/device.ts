@@ -1211,3 +1211,307 @@ export const internalDeviceCapabilityManifestConfirmResponseSchema = z.strictObj
 export type InternalDeviceCapabilityManifestConfirmResponse = z.infer<
   typeof internalDeviceCapabilityManifestConfirmResponseSchema
 >;
+
+/**
+ * `pichu-device-state-report-v1`: a reported operational state is an authenticated declaration
+ * signed by the device's current Ed25519 credential and merely relayed by a phone. The signed
+ * envelope below is the only input of the canonical message; the transport channel and the
+ * relaying user are NOT signed and never describe the source of the observation.
+ */
+export const DEVICE_STATE_REPORT_PROTOCOL_VERSION = 'pichu-device-state-report-v1' as const;
+
+export const DEVICE_STATE_REPORT_LIMITS = {
+  valueCanonicalJsonBytes: 2048,
+  canonicalMessageBytes: 8192,
+  valueMaxDepth: 8,
+} as const;
+
+/** Literal written in the signed message when `observedAt` is absent (`UNAVAILABLE` time trust). */
+export const DEVICE_STATE_REPORT_OBSERVED_AT_UNAVAILABLE = 'UNAVAILABLE' as const;
+/** Literal written in the signed message for an absent `commandId` / `appliedConfigurationVersion`. */
+export const DEVICE_STATE_REPORT_ABSENT = 'NONE' as const;
+/** Literal written in the signed message for an `UNKNOWN` quality (no value). */
+export const DEVICE_STATE_REPORT_NULL_VALUE = 'null' as const;
+
+export const DEVICE_STATE_REPORT_QUALITIES = ['MEASURED', 'ESTIMATED', 'UNKNOWN'] as const;
+export const deviceStateReportQualitySchema = z.enum(DEVICE_STATE_REPORT_QUALITIES);
+export type DeviceStateReportQuality = z.infer<typeof deviceStateReportQualitySchema>;
+
+export const DEVICE_STATE_REPORT_OBSERVATION_SOURCES = [
+  'DEVICE_SENSOR',
+  'DEVICE_INFERENCE',
+  'NONE',
+] as const;
+export const deviceStateReportObservationSourceSchema = z.enum(
+  DEVICE_STATE_REPORT_OBSERVATION_SOURCES,
+);
+export type DeviceStateReportObservationSource = z.infer<
+  typeof deviceStateReportObservationSourceSchema
+>;
+
+export const DEVICE_STATE_REPORT_OBSERVATION_TIME_TRUST = [
+  'TRUSTED',
+  'UNTRUSTED',
+  'UNAVAILABLE',
+] as const;
+export const deviceStateReportObservationTimeTrustSchema = z.enum(
+  DEVICE_STATE_REPORT_OBSERVATION_TIME_TRUST,
+);
+export type DeviceStateReportObservationTimeTrust = z.infer<
+  typeof deviceStateReportObservationTimeTrustSchema
+>;
+
+/** The phone only relays; it is never the source of a physical observation. */
+export const DEVICE_STATE_REPORT_TRANSPORT_CHANNELS = [
+  'PHONE_RELAY_BLE',
+  'PHONE_RELAY_LOCAL_WIFI',
+] as const;
+export const deviceStateReportTransportChannelSchema = z.enum(
+  DEVICE_STATE_REPORT_TRANSPORT_CHANNELS,
+);
+export type DeviceStateReportTransportChannel = z.infer<
+  typeof deviceStateReportTransportChannelSchema
+>;
+
+const stateReportPositiveSafeIntegerSchema = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
+const stateReportNonNegativeSafeIntegerSchema = z
+  .number()
+  .int()
+  .min(0)
+  .max(Number.MAX_SAFE_INTEGER);
+
+/** Opaque device/client identifier: never parsed, ordered or interpreted. */
+export const DEVICE_STATE_REPORT_OPAQUE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+export const deviceStateReportOpaqueIdSchema = z
+  .string()
+  .regex(DEVICE_STATE_REPORT_OPAQUE_ID_PATTERN, 'Invalid opaque identifier');
+/** `NONE` is reserved for "no command"; it can never be a real command identifier. */
+export const deviceStateReportCommandIdSchema = deviceStateReportOpaqueIdSchema.refine(
+  (value) => value !== DEVICE_STATE_REPORT_ABSENT,
+  { message: 'commandId NONE is reserved' },
+);
+
+/** State schema selector (closed catalogue owned by Automation); never interpreted by Device. */
+export const deviceStateReportSchemaKindSchema = z
+  .string()
+  .regex(/^[A-Z][A-Z0-9_]{0,63}$/, 'Invalid state schema kind');
+
+/** Canonical UTC instant with fixed millisecond precision (`YYYY-MM-DDTHH:mm:ss.sssZ`). */
+export const deviceStateReportInstantSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/, 'Invalid canonical UTC instant')
+  .refine(
+    (value) => {
+      const parsed = new Date(value);
+      return !Number.isNaN(parsed.getTime()) && parsed.toISOString() === value;
+    },
+    { message: 'Invalid canonical UTC instant' },
+  );
+
+const STATE_VALUE_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+/** Printable ASCII except `"` and `\`, so JSON escaping can never differ between implementations. */
+const STATE_VALUE_STRING_PATTERN = /^[\x20\x21\x23-\x5b\x5d-\x7e]*$/;
+
+function encodeStateValue(value: unknown, depth: number): string | null {
+  if (depth > DEVICE_STATE_REPORT_LIMITS.valueMaxDepth) return null;
+  if (value === null) return 'null';
+  switch (typeof value) {
+    case 'boolean':
+      return value ? 'true' : 'false';
+    case 'number':
+      return Number.isSafeInteger(value) && !Object.is(value, -0) ? String(value) : null;
+    case 'string':
+      return STATE_VALUE_STRING_PATTERN.test(value) ? `"${value}"` : null;
+    case 'object':
+      break;
+    default:
+      return null;
+  }
+  if (Array.isArray(value)) {
+    const items: string[] = [];
+    for (const item of value) {
+      const encoded = encodeStateValue(item, depth + 1);
+      if (encoded === null) return null;
+      items.push(encoded);
+    }
+    return `[${items.join(',')}]`;
+  }
+  const prototype = Object.getPrototypeOf(value) as unknown;
+  if (prototype !== Object.prototype && prototype !== null) return null;
+  if (Object.getOwnPropertySymbols(value).length > 0) return null;
+  const record = value as Record<string, unknown>;
+  const members: string[] = [];
+  for (const key of Object.keys(record).sort()) {
+    if (!STATE_VALUE_KEY_PATTERN.test(key)) return null;
+    const encoded = encodeStateValue(record[key], depth + 1);
+    if (encoded === null) return null;
+    members.push(`"${key}":${encoded}`);
+  }
+  return `{${members.join(',')}}`;
+}
+
+/**
+ * Deterministic JSON of a reported state value, or `null` when the value is not representable.
+ * The root must be a plain object. Only ASCII-restricted, easily reproducible content is allowed:
+ * keys `[A-Za-z][A-Za-z0-9_]{0,63}` sorted by code unit, no whitespace, `null`, booleans, safe
+ * integers (no fractions, exponents or `-0`), printable-ASCII strings without `"`/`\`, arrays and
+ * nested objects up to depth 8. The result is also bounded to 2048 bytes (ASCII, 1 char = 1 byte).
+ */
+export function canonicalDeviceStateReportValue(value: unknown): string | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const canonical = encodeStateValue(value, 0);
+  if (canonical === null || canonical.length > DEVICE_STATE_REPORT_LIMITS.valueCanonicalJsonBytes) {
+    return null;
+  }
+  return canonical;
+}
+
+/**
+ * Validates the raw input (not a zod-cloned copy): zod's record parsing silently drops
+ * `__proto__`, which would let the verified value differ from what the device signed.
+ */
+export const deviceStateReportValueSchema = z.custom<Record<string, unknown>>(
+  (value) => canonicalDeviceStateReportValue(value) !== null,
+  {
+    message: 'Reported state value must be a canonical JSON object (ASCII, bounded size and depth)',
+  },
+);
+export type DeviceStateReportValue = z.infer<typeof deviceStateReportValueSchema>;
+
+const DEVICE_STATE_REPORT_SOURCE_BY_QUALITY: Readonly<
+  Record<DeviceStateReportQuality, DeviceStateReportObservationSource>
+> = Object.freeze({
+  MEASURED: 'DEVICE_SENSOR',
+  ESTIMATED: 'DEVICE_INFERENCE',
+  UNKNOWN: 'NONE',
+});
+
+/**
+ * Cross-field observation invariants shared by the signed envelope and the stored projection:
+ * `UNKNOWN` carries no value and source `NONE`; `ESTIMATED` is always `DEVICE_INFERENCE`;
+ * `MEASURED` is always `DEVICE_SENSOR`; `observedAt` is absent exactly when the time is
+ * `UNAVAILABLE`.
+ */
+export function addDeviceStateReportObservationIssues(
+  observation: {
+    quality: DeviceStateReportQuality;
+    observationSource: DeviceStateReportObservationSource;
+    observationTimeTrust: DeviceStateReportObservationTimeTrust;
+    observedAt: string | null;
+    value: unknown;
+  },
+  context: z.RefinementCtx,
+): void {
+  if (
+    observation.observationSource !== DEVICE_STATE_REPORT_SOURCE_BY_QUALITY[observation.quality]
+  ) {
+    context.addIssue({
+      code: 'custom',
+      path: ['observationSource'],
+      message: 'observationSource does not match the report quality',
+    });
+  }
+  if (observation.quality === 'UNKNOWN') {
+    if (observation.value !== null) {
+      context.addIssue({
+        code: 'custom',
+        path: ['value'],
+        message: 'UNKNOWN reports carry no value',
+      });
+    }
+  } else if (observation.value === null) {
+    context.addIssue({
+      code: 'custom',
+      path: ['value'],
+      message: 'MEASURED and ESTIMATED reports require a value',
+    });
+  }
+  if ((observation.observedAt === null) !== (observation.observationTimeTrust === 'UNAVAILABLE')) {
+    context.addIssue({
+      code: 'custom',
+      path: ['observedAt'],
+      message: 'observedAt must be present exactly when observation time is available',
+    });
+  }
+}
+
+const deviceStateReportSignedFieldsShape = {
+  deviceId: objectIdSchema,
+  vehicleId: objectIdSchema,
+  moduleId: objectIdSchema,
+  credentialId: objectIdSchema,
+  credentialFingerprint: deviceFingerprintSchema,
+  reportId: deviceStateReportOpaqueIdSchema,
+  bootId: deviceStateReportOpaqueIdSchema,
+  bootCounter: stateReportPositiveSafeIntegerSchema,
+  sequence: stateReportNonNegativeSafeIntegerSchema,
+  schemaKind: deviceStateReportSchemaKindSchema,
+  schemaVersion: stateReportPositiveSafeIntegerSchema,
+  quality: deviceStateReportQualitySchema,
+  observationSource: deviceStateReportObservationSourceSchema,
+  observationTimeTrust: deviceStateReportObservationTimeTrustSchema,
+  observedAt: deviceStateReportInstantSchema.nullable(),
+  appliedConfigurationVersion: stateReportPositiveSafeIntegerSchema.nullable(),
+  commandId: deviceStateReportCommandIdSchema.nullable(),
+  value: deviceStateReportValueSchema.nullable(),
+};
+
+/** Exactly the fields covered by the Ed25519 signature, in canonical message order. */
+export const deviceStateReportSignedFieldsSchema = z
+  .strictObject(deviceStateReportSignedFieldsShape)
+  .superRefine(addDeviceStateReportObservationIssues);
+export type DeviceStateReportSignedFields = z.infer<typeof deviceStateReportSignedFieldsSchema>;
+
+/** Signed fields plus the canonical 64-byte Ed25519 signature. */
+export const deviceStateReportEnvelopeSchema = z
+  .strictObject({
+    ...deviceStateReportSignedFieldsShape,
+    signature: deviceEd25519SignatureSchema,
+  })
+  .superRefine(addDeviceStateReportObservationIssues);
+export type DeviceStateReportEnvelope = z.infer<typeof deviceStateReportEnvelopeSchema>;
+
+/**
+ * Automation -> Device verification request
+ * (`POST /internal/vehicles/:vehicleId/devices/:deviceId/state-reports/verify`).
+ * Device reconstructs the canonical message from these fields; no client-supplied message bytes
+ * are ever accepted. `expectedCapability` is the module's capability as known by Automation.
+ */
+export const internalDeviceStateReportVerifyRequestSchema = z.strictObject({
+  envelope: deviceStateReportEnvelopeSchema,
+  expectedCapability: z.strictObject({
+    capabilityKey: deviceCapabilityKeySchema,
+    kind: deviceCapabilityKindSchema,
+  }),
+});
+export type InternalDeviceStateReportVerifyRequest = z.infer<
+  typeof internalDeviceStateReportVerifyRequestSchema
+>;
+
+/**
+ * Point-in-time verification result. Failures are never `verified: false`: Device answers with an
+ * error status instead. The response proves what Device checked at `evaluatedAt` (it is not a
+ * standing authorization) and contains no key material, signature or PEM.
+ */
+export const internalDeviceStateReportVerifyResponseSchema = z.strictObject({
+  verified: z.literal(true),
+  protocol: z.literal(DEVICE_STATE_REPORT_PROTOCOL_VERSION),
+  /** `sha256:` digest of the exact canonical message reconstructed by Device. */
+  messageHash: z.string().regex(/^sha256:[0-9a-f]{64}$/, 'Invalid message hash'),
+  deviceId: objectIdSchema,
+  vehicleId: objectIdSchema,
+  moduleId: objectIdSchema,
+  credentialId: objectIdSchema,
+  fingerprint: deviceFingerprintSchema,
+  credentialStatus: z.literal('ACTIVE'),
+  deviceStatus: z.literal('ACTIVE'),
+  capabilityEvidenceStatus: z.literal('VERIFIED'),
+  capabilityKey: deviceCapabilityKeySchema,
+  capabilityKind: deviceCapabilityKindSchema,
+  capabilityVersion: deviceCapabilityVersionSchema,
+  capabilityManifestId: objectIdSchema,
+  evaluatedAt: z.string().datetime({ offset: true }),
+});
+export type InternalDeviceStateReportVerifyResponse = z.infer<
+  typeof internalDeviceStateReportVerifyResponseSchema
+>;

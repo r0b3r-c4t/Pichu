@@ -12,7 +12,8 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "typecheck": "pnpm build:shared && pnpm -r --if-present typecheck",
-    "tkt020:integration": "node --import tsx scripts/tkt020-rules.integration.ts"
+    "tkt020:integration": "node --import tsx scripts/tkt020-rules.integration.ts",
+    "tkt021:integration": "node --import tsx scripts/tkt021-reported-state.integration.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

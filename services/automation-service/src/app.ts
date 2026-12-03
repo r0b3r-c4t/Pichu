@@ -5,7 +5,10 @@ import { internalAuthPlugin } from '@pichu/internal-auth-adapters/fastify';
 import type { NonceStore } from '@pichu/internal-auth-adapters/types';
 import { assertAutomationDatabaseReady } from './database/bootstrap.js';
 import { docsRoutes } from './routes/docs.js';
+import type { ReportedStateCatalog } from './domain/reported-state-catalog.js';
+import type { FreshnessPolicy } from './domain/reported-state-freshness.js';
 import { moduleRoutes } from './routes/modules.js';
+import { reportedStateRoutes } from './routes/reported-state.js';
 import { ruleRoutes } from './routes/rules.js';
 import type { AutomationDeviceClient } from './services/device-client.service.js';
 import type { AutomationVehicleClient } from './services/vehicle-client.service.js';
@@ -27,6 +30,12 @@ export interface AutomationAppDependencies {
   moduleClients?: {
     vehicle: (request: FastifyRequest) => AutomationVehicleClient;
     device: (request: FastifyRequest) => AutomationDeviceClient;
+  };
+  /** Test seams; the closed production catalog and the default freshness policy otherwise. */
+  reportedState?: {
+    catalog?: ReportedStateCatalog;
+    freshnessPolicy?: FreshnessPolicy;
+    now?: () => Date;
   };
   logger?: boolean;
   https?: ServerOptions;
@@ -152,6 +161,16 @@ export function createApp(dependencies: AutomationAppDependencies = {}): Fastify
           route: '/vehicles/:vehicleId/modules/:moduleId/rules/:ruleId',
           senders: ['api-gateway'],
         },
+        reportedStateAccept: {
+          method: 'POST',
+          route: '/vehicles/:vehicleId/modules/:moduleId/reported-state',
+          senders: ['api-gateway'],
+        },
+        reportedStateGet: {
+          method: 'GET',
+          route: '/vehicles/:vehicleId/modules/:moduleId/reported-state',
+          senders: ['api-gateway'],
+        },
       },
       routes: async (scope) => {
         const clientConfig = {
@@ -169,6 +188,16 @@ export function createApp(dependencies: AutomationAppDependencies = {}): Fastify
         };
         await scope.register(moduleRoutes, routeOptions);
         await scope.register(ruleRoutes, routeOptions);
+        await scope.register(reportedStateRoutes, {
+          ...routeOptions,
+          ...(dependencies.reportedState?.catalog
+            ? { reportedStateCatalog: dependencies.reportedState.catalog }
+            : {}),
+          ...(dependencies.reportedState?.freshnessPolicy
+            ? { freshnessPolicy: dependencies.reportedState.freshnessPolicy }
+            : {}),
+          ...(dependencies.reportedState?.now ? { now: dependencies.reportedState.now } : {}),
+        });
       },
     });
   }

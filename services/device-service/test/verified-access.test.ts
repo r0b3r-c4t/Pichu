@@ -111,6 +111,11 @@ test('every internal Device data endpoint admits only vehicle-service and never 
       url: `/internal/vehicles/${vehicleId}/devices/capabilities-batch`,
       body: { deviceIds: [deviceId] },
     },
+    {
+      method: 'POST',
+      url: `/internal/vehicles/${vehicleId}/devices/${deviceId}/state-reports/verify`,
+      body: {},
+    },
   ];
 
   for (const op of operations) {
@@ -294,6 +299,7 @@ test('Swagger documents exactly the routes that exist', async (context) => {
     'POST /internal/devices/{deviceId}/link',
     'POST /internal/devices/{deviceId}/revoke',
     'POST /internal/vehicles/{vehicleId}/devices/capabilities-batch',
+    'POST /internal/vehicles/{vehicleId}/devices/{deviceId}/state-reports/verify',
   ]);
   for (const { method, path } of documented) {
     assert.ok(method === 'GET' || method === 'POST' || method === 'PATCH');

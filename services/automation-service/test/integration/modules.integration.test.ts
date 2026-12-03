@@ -10,6 +10,7 @@ import type {
 } from '@pichu/internal-auth-adapters/types';
 import { createApp } from '../../src/app.js';
 import { applyAutomationRuleMigration } from '../../src/database/automation-rule-migration.js';
+import { applyAutomationReportedStateMigration } from '../../src/database/reported-state-migration.js';
 import {
   AUTOMATION_DOMAIN_MODELS,
   AUTOMATION_HTTP_MIGRATION_ID,
@@ -132,6 +133,9 @@ const vehicleClient: AutomationVehicleClient = {
 };
 
 const deviceClient: AutomationDeviceClient = {
+  async verifyStateReport() {
+    throw new Error('Module tests never verify state reports');
+  },
   async getCapabilities(vehicleId, deviceId) {
     return capability(vehicleId, deviceId);
   },
@@ -230,6 +234,7 @@ before(async () => {
   await applyAutomationMigration(db());
   await applyAutomationHttpMigration(db());
   await applyAutomationRuleMigration(db());
+  await applyAutomationReportedStateMigration(db());
 });
 
 after(async () => {

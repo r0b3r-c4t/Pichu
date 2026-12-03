@@ -26,6 +26,11 @@ export const CURRENT_AUTOMATION_RULE_STATUSES = ['DRAFT', 'ENABLED', 'DISABLED']
 export const RULE_ARCHIVE_REASONS = ['SUPERSEDED', 'MODULE_RETIRED', 'ADMINISTRATIVE'] as const;
 export type RuleArchiveReason = (typeof RULE_ARCHIVE_REASONS)[number];
 
+/** Closed state-schema selector owned by Automation (never interpreted by Device). */
+export const REPORTED_STATE_SCHEMA_KIND_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+/** Credential fingerprint as carried by signed reports: `sha256:<64 lowercase hex>`. */
+export const CREDENTIAL_FINGERPRINT_PATTERN = /^sha256:[0-9a-f]{64}$/;
+
 export const REPORTED_STATE_QUALITIES = ['MEASURED', 'ESTIMATED', 'UNKNOWN'] as const;
 export type ReportedStateQuality = (typeof REPORTED_STATE_QUALITIES)[number];
 /** What produced the observation, independent of who signed it and how it travelled. */

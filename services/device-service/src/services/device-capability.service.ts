@@ -352,7 +352,7 @@ export function assembleDeviceCapabilitiesRecord(
   return parsed.data;
 }
 
-async function loadCapabilitiesForDeviceInSession(
+export async function loadCapabilitiesForDeviceInSession(
   device: InternalDeviceRecord,
   session: ClientSession,
   now: Date,

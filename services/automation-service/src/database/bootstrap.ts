@@ -6,6 +6,10 @@ import {
 import { AutomationRuleModel } from '../models/automation-rule.model.js';
 import { ModuleConfigurationModel } from '../models/module-configuration.model.js';
 import { ReportedStateModel } from '../models/reported-state.model.js';
+import {
+  AutomationReportDedupeModel,
+  REPORT_DEDUPE_INDEXES,
+} from '../models/automation-report-dedupe.model.js';
 import { VehicleModuleModel } from '../models/vehicle-module.model.js';
 import { AutomationIdempotencyRecordModel } from '../models/automation-idempotency.model.js';
 
@@ -16,12 +20,14 @@ export const AUTOMATION_DOMAIN_MODELS = [
   ModuleConfigurationModel,
   AutomationRuleModel,
   ReportedStateModel,
+  AutomationReportDedupeModel,
 ] as const;
 
 export const AUTOMATION_MIGRATION_COLLECTION = 'automation_migrations';
 export const AUTOMATION_FOUNDATION_MIGRATION_ID = 'tkt-018-automation-foundation';
 export const AUTOMATION_HTTP_MIGRATION_ID = 'tkt-019.2-automation-http-idempotency';
 export const AUTOMATION_RULES_MIGRATION_ID = 'tkt-020-automation-rules';
+export const AUTOMATION_REPORTED_STATE_MIGRATION_ID = 'tkt-021-reported-state-ingestion';
 
 export class AutomationSchemaNotReadyError extends Error {
   override readonly name = 'AutomationSchemaNotReadyError';
@@ -129,6 +135,12 @@ export const CRITICAL_INDEXES: readonly CollectionIndexSpec[] = [
       { name: 'reported_state_vehicle_idx', key: { vehicleId: 1 } },
       { name: 'reported_state_device_idx', key: { deviceId: 1 } },
     ],
+  },
+  {
+    collection: AutomationReportDedupeModel.collection.name,
+    // Device-scoped uniqueness for report identity, report position and boot binding; see
+    // `REPORT_DEDUPE_INDEXES` for the exact definitions.
+    indexes: REPORT_DEDUPE_INDEXES.map((index) => ({ ...index })),
   },
   {
     collection: AutomationIdempotencyRecordModel.collection.name,
@@ -299,6 +311,22 @@ export async function assertAutomationRulesMigrationRecorded(db: MongoDb): Promi
   }
 }
 
+export async function isAutomationReportedStateMigrationRecorded(db: MongoDb): Promise<boolean> {
+  return (
+    (await db
+      .collection<{ _id: string }>(AUTOMATION_MIGRATION_COLLECTION)
+      .findOne({ _id: AUTOMATION_REPORTED_STATE_MIGRATION_ID }, { maxTimeMS: 500 })) !== null
+  );
+}
+
+export async function assertAutomationReportedStateMigrationRecorded(db: MongoDb): Promise<void> {
+  if (!(await isAutomationReportedStateMigrationRecorded(db))) {
+    throw new AutomationSchemaNotReadyError(
+      'Automation reported state migration has not been applied',
+    );
+  }
+}
+
 /** Transactions (snapshot, majority) require a writable replica-set primary. */
 export async function assertWritableReplicaSetPrimary(db: MongoDb): Promise<void> {
   let hello: { setName?: unknown; isWritablePrimary?: unknown };
@@ -330,6 +358,7 @@ export async function assertAutomationDatabaseReady(
   await assertAutomationFoundationMigrationRecorded(db);
   await assertAutomationHttpMigrationRecorded(db);
   await assertAutomationRulesMigrationRecorded(db);
+  await assertAutomationReportedStateMigrationRecorded(db);
 }
 
 /**

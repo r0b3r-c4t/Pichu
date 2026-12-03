@@ -43,6 +43,16 @@ export function vehicleOpenRulesBarrierId(vehicleId: { toString(): string }): st
 }
 
 /**
+ * Barrier id serializing every reported-state ingestion of one device (TKT-021). Boot identity and
+ * report order are device-wide facts shared by all modules of the device, so the transactions that
+ * record them must not interleave. Acquisition order is always: this device barrier first, then
+ * the module revision CAS; nothing takes them in the opposite order.
+ */
+export function deviceReportedStateBarrierId(deviceId: { toString(): string }): string {
+  return `device:${deviceId.toString()}:reported-state`;
+}
+
+/**
  * Takes the write barrier for `barrierId` inside the caller's transaction. The `$inc` is a real
  * write: a concurrent transaction touching the same barrier fails with a transient write
  * conflict and is retried by `runInAutomationTransaction`, never reading a stale count.

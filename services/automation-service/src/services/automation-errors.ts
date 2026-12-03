@@ -28,7 +28,13 @@ export type AutomationErrorCode =
   | 'UNSUPPORTED_RULE_DEFINITION'
   | 'INVALID_RULE_DEFINITION'
   | 'EXECUTION_UNAVAILABLE'
-  | 'LIMIT_EXCEEDED';
+  | 'LIMIT_EXCEEDED'
+  | 'INVALID_REPORTED_STATE'
+  | 'UNSUPPORTED_REPORTED_STATE'
+  | 'UNKNOWN_CONFIGURATION_VERSION'
+  | 'REPORT_ID_CONFLICT'
+  | 'BOOT_CONFLICT'
+  | 'SEQUENCE_CONFLICT';
 
 export class AutomationServiceError extends Error {
   override readonly name = 'AutomationServiceError';

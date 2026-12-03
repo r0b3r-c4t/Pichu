@@ -1,6 +1,23 @@
 import { z } from 'zod';
 import { objectIdSchema } from './common.js';
-import { deviceIdempotencyKeySchema } from './device.js';
+import {
+  addDeviceStateReportObservationIssues,
+  deviceCapabilityEvidenceStatusSchema,
+  deviceCredentialEffectiveStatusSchema,
+  deviceFingerprintSchema,
+  deviceIdempotencyKeySchema,
+  deviceStateReportCommandIdSchema,
+  deviceStateReportEnvelopeSchema,
+  deviceStateReportInstantSchema,
+  deviceStateReportObservationSourceSchema,
+  deviceStateReportObservationTimeTrustSchema,
+  deviceStateReportOpaqueIdSchema,
+  deviceStateReportQualitySchema,
+  deviceStateReportSchemaKindSchema,
+  deviceStateReportTransportChannelSchema,
+  deviceStateReportValueSchema,
+  deviceStatusSchema,
+} from './device.js';
 import { internalRequestHeadersV2Schema } from './internal.js';
 
 export const DISPLAY_NAME_MAX_LENGTH = 80;
@@ -695,10 +712,302 @@ export const internalAutomationRuleHistoryQuerySchema = automationRuleHistoryQue
   userId: objectIdSchema,
 });
 
-export const reportedStateSchema = z.strictObject({
-  moduleId: objectIdSchema,
-  state: z.record(z.string(), z.unknown()),
-  reportedAt: z.string().datetime({ offset: true }),
-  sourceDeviceId: objectIdSchema.nullable(),
+/**
+ * Reported operational state (TKT-018 model + TKT-021 protocol). It is the *last accepted
+ * declaration* signed by the module's device; it never says the physical state is currently
+ * confirmed. Freshness and current validity are derived at read time and live in separate objects
+ * (`reportedStateFreshnessSchema`, `reportedStateValidityContextSchema`).
+ */
+export const reportedStateEmitterSchema = z.strictObject({
+  type: z.literal('DEVICE'),
+  deviceId: objectIdSchema,
+  /** Credential that signed the report, as verified when the report was accepted. */
+  credentialId: objectIdSchema,
+  credentialFingerprint: deviceFingerprintSchema,
 });
+export type ReportedStateEmitter = z.infer<typeof reportedStateEmitterSchema>;
+
+/** The phone is a relay only; the relaying user is internal and never part of the projection. */
+export const reportedStateTransportSchema = z.strictObject({
+  channel: deviceStateReportTransportChannelSchema,
+});
+export type ReportedStateTransport = z.infer<typeof reportedStateTransportSchema>;
+
+export const reportedStateSchema = z
+  .strictObject({
+    moduleId: objectIdSchema,
+    vehicleId: objectIdSchema,
+    deviceId: objectIdSchema,
+    schemaKind: deviceStateReportSchemaKindSchema,
+    schemaVersion: positiveSafeIntegerSchema,
+    quality: deviceStateReportQualitySchema,
+    value: deviceStateReportValueSchema.nullable(),
+    observationSource: deviceStateReportObservationSourceSchema,
+    observedAt: deviceStateReportInstantSchema.nullable(),
+    observationTimeTrust: deviceStateReportObservationTimeTrustSchema,
+    receivedAt: dateTimeSchema,
+    emitter: reportedStateEmitterSchema,
+    transport: reportedStateTransportSchema,
+    reportId: deviceStateReportOpaqueIdSchema,
+    /** Opaque boot identifier: compared only for equality, never ordered. */
+    bootId: deviceStateReportOpaqueIdSchema,
+    bootCounter: positiveSafeIntegerSchema,
+    sequence: nonNegativeSafeIntegerSchema,
+    commandId: deviceStateReportCommandIdSchema.nullable(),
+    appliedConfigurationVersion: positiveSafeIntegerSchema.nullable(),
+    revision: nonNegativeSafeIntegerSchema,
+  })
+  .superRefine((state, context) => {
+    addDeviceStateReportObservationIssues(state, context);
+    if (state.emitter.deviceId !== state.deviceId) {
+      context.addIssue({
+        code: 'custom',
+        path: ['emitter', 'deviceId'],
+        message: 'The emitter must be the module device',
+      });
+    }
+  });
 export type ReportedState = z.infer<typeof reportedStateSchema>;
+
+/** Public submission (`POST /api/vehicles/:vehicleId/modules/:moduleId/reported-state`). */
+export const reportedStateSubmitRequestSchema = z.strictObject({
+  /** Signed fields plus Ed25519 signature; `userId` is never part of it. */
+  envelope: deviceStateReportEnvelopeSchema,
+  /** Unsigned: describes how the phone relayed the report, not who observed it. */
+  transport: reportedStateTransportSchema,
+});
+export type ReportedStateSubmitRequest = z.infer<typeof reportedStateSubmitRequestSchema>;
+
+/** Gateway -> Automation submission; `userId` is derived from the verified authentication context. */
+export const internalReportedStateSubmitRequestSchema = reportedStateSubmitRequestSchema.extend({
+  userId: objectIdSchema,
+});
+export type InternalReportedStateSubmitRequest = z.infer<
+  typeof internalReportedStateSubmitRequestSchema
+>;
+
+/**
+ * `ACCEPTED`: stored as the new last state of the module. `REPLAY`: the same `reportId` with the
+ * same signed content was already recorded; nothing is written. `NO_CHANGE`: valid, newer for the
+ * module and re-declaring the stored observation; its identity and position are recorded but the
+ * projection is untouched. `STALE_REPORT`: authenticated but older than the device's current boot
+ * or than the module's position in the current boot; its identity is recorded and the projection
+ * is never replaced.
+ */
+export const REPORTED_STATE_SUBMIT_OUTCOMES = [
+  'ACCEPTED',
+  'REPLAY',
+  'NO_CHANGE',
+  'STALE_REPORT',
+] as const;
+export const reportedStateSubmitOutcomeSchema = z.enum(REPORTED_STATE_SUBMIT_OUTCOMES);
+export type ReportedStateSubmitOutcome = z.infer<typeof reportedStateSubmitOutcomeSchema>;
+
+export const reportedStateSubmitResponseSchema = z
+  .strictObject({
+    outcome: reportedStateSubmitOutcomeSchema,
+    reportId: deviceStateReportOpaqueIdSchema,
+    /**
+     * Current stored state of the module after evaluating the report, whatever the outcome. It is
+     * `null` only when the module has no projection yet and the report was `STALE_REPORT` (older
+     * than a boot already recorded for the device) or a `REPLAY` of such a report.
+     */
+    reportedState: reportedStateSchema.nullable(),
+  })
+  .superRefine((response, context) => {
+    if (
+      response.reportedState === null &&
+      response.outcome !== 'STALE_REPORT' &&
+      response.outcome !== 'REPLAY'
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['reportedState'],
+        message: 'Only STALE_REPORT and REPLAY may carry no stored state',
+      });
+      return;
+    }
+    if (
+      response.outcome === 'ACCEPTED' &&
+      response.reportedState !== null &&
+      response.reportedState.reportId !== response.reportId
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['reportedState', 'reportId'],
+        message: 'An ACCEPTED report must be the stored state',
+      });
+    }
+  });
+export type ReportedStateSubmitResponse = z.infer<typeof reportedStateSubmitResponseSchema>;
+
+export const reportedStateParamsSchema = moduleParamsSchema;
+export type ReportedStateParams = z.infer<typeof reportedStateParamsSchema>;
+
+export const reportedStateReadQuerySchema = z.strictObject({});
+export type ReportedStateReadQuery = z.infer<typeof reportedStateReadQuerySchema>;
+
+export const internalReportedStateReadQuerySchema = z.strictObject({ userId: objectIdSchema });
+export type InternalReportedStateReadQuery = z.infer<typeof internalReportedStateReadQuerySchema>;
+
+/**
+ * Freshness derived at read time and never persisted. `FRESH`/`STALE` require a trusted,
+ * plausible `observedAt`; it is never inferred from `receivedAt`. Only a fresh `MEASURED`
+ * observation confirms the physical state.
+ */
+export const reportedStateFreshnessSchema = z
+  .strictObject({
+    evaluatedAt: dateTimeSchema,
+    receptionAgeMs: nonNegativeSafeIntegerSchema.nullable(),
+    observationAgeMs: nonNegativeSafeIntegerSchema.nullable(),
+    observationTimeTrust: deviceStateReportObservationTimeTrustSchema,
+    temporalFreshness: z.enum(['FRESH', 'STALE', 'UNKNOWN']),
+    quality: deviceStateReportQualitySchema,
+    confirmsPhysicalState: z.boolean(),
+  })
+  .superRefine((freshness, context) => {
+    const temporal = freshness.temporalFreshness;
+    if (temporal === 'UNKNOWN') {
+      if (freshness.observationAgeMs !== null || freshness.confirmsPhysicalState) {
+        context.addIssue({
+          code: 'custom',
+          path: ['temporalFreshness'],
+          message: 'UNKNOWN freshness has no observation age and confirms nothing',
+        });
+      }
+    } else if (
+      freshness.observationAgeMs === null ||
+      freshness.observationTimeTrust !== 'TRUSTED'
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['temporalFreshness'],
+        message: 'FRESH and STALE require a trusted observation time and age',
+      });
+    }
+    if (
+      freshness.confirmsPhysicalState !== (freshness.quality === 'MEASURED' && temporal === 'FRESH')
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['confirmsPhysicalState'],
+        message: 'Only a fresh MEASURED observation confirms the physical state',
+      });
+    }
+  });
+export type ReportedStateFreshness = z.infer<typeof reportedStateFreshnessSchema>;
+
+/**
+ * Evidence evaluated *now*, deliberately separate from the evidence verified when the report was
+ * accepted (`reportedState.emitter`). `UNVERIFIABLE` means upstream services could not be
+ * consulted; no current evidence is then asserted. A stored report never becomes valid again
+ * because the evidence of another credential is current.
+ */
+export const REPORTED_STATE_VALIDITY_VALUES = [
+  'VALID',
+  'EVIDENCE_NOT_CURRENT',
+  'UNVERIFIABLE',
+] as const;
+export const reportedStateValidityContextSchema = z
+  .strictObject({
+    evaluatedAt: dateTimeSchema,
+    upstreamStatus: z.enum(['AVAILABLE', 'UNAVAILABLE']),
+    moduleStatus: moduleStatusSchema,
+    effectiveAvailability: moduleEffectiveAvailabilitySchema,
+    deviceStatus: deviceStatusSchema.nullable(),
+    credentialStatus: deviceCredentialEffectiveStatusSchema.nullable(),
+    /** Whether the credential that signed the stored report is still the device's current one. */
+    emitterCredentialCurrent: z.boolean().nullable(),
+    capabilityEvidenceStatus: deviceCapabilityEvidenceStatusSchema.nullable(),
+    validity: z.enum(REPORTED_STATE_VALIDITY_VALUES),
+  })
+  .superRefine((value, context) => {
+    const unavailable = value.upstreamStatus === 'UNAVAILABLE';
+    const currentEvidence = [
+      value.deviceStatus,
+      value.credentialStatus,
+      value.emitterCredentialCurrent,
+      value.capabilityEvidenceStatus,
+    ];
+    if (
+      unavailable &&
+      (currentEvidence.some((item) => item !== null) || value.validity !== 'UNVERIFIABLE')
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['upstreamStatus'],
+        message: 'Unavailable upstream services assert no current evidence and are UNVERIFIABLE',
+      });
+    }
+    if (!unavailable && currentEvidence.some((item) => item === null)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['upstreamStatus'],
+        message: 'Available upstream services must provide the full current evidence',
+      });
+    }
+    if (!unavailable && value.validity === 'UNVERIFIABLE') {
+      context.addIssue({
+        code: 'custom',
+        path: ['validity'],
+        message: 'UNVERIFIABLE is reserved for unavailable upstream services',
+      });
+    }
+    if (
+      value.validity === 'VALID' &&
+      (value.deviceStatus !== 'ACTIVE' ||
+        value.credentialStatus !== 'ACTIVE' ||
+        value.emitterCredentialCurrent !== true ||
+        value.capabilityEvidenceStatus !== 'VERIFIED')
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['validity'],
+        message:
+          'VALID requires current ACTIVE device and credential, the emitter credential and VERIFIED capabilities',
+      });
+    }
+  });
+export type ReportedStateValidityContext = z.infer<typeof reportedStateValidityContextSchema>;
+
+/** GET response: projection + derived freshness + current validity context, kept separate. */
+export const reportedStateReadResponseSchema = z
+  .strictObject({
+    moduleId: objectIdSchema,
+    vehicleId: objectIdSchema,
+    /** `null` when the module has never accepted a report; nothing is inferred in that case. */
+    reportedState: reportedStateSchema.nullable(),
+    freshness: reportedStateFreshnessSchema.nullable(),
+    validity: reportedStateValidityContextSchema,
+  })
+  .superRefine((response, context) => {
+    const state = response.reportedState;
+    if ((state === null) !== (response.freshness === null)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['freshness'],
+        message: 'Freshness must be present exactly when a reported state exists',
+      });
+    }
+    if (state === null) return;
+    if (state.moduleId !== response.moduleId || state.vehicleId !== response.vehicleId) {
+      context.addIssue({
+        code: 'custom',
+        path: ['reportedState'],
+        message: 'The reported state must belong to the requested module and vehicle',
+      });
+    }
+    const freshness = response.freshness;
+    if (
+      freshness !== null &&
+      (freshness.quality !== state.quality ||
+        freshness.observationTimeTrust !== state.observationTimeTrust)
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['freshness'],
+        message: 'Freshness must describe the returned reported state',
+      });
+    }
+  });
+export type ReportedStateReadResponse = z.infer<typeof reportedStateReadResponseSchema>;
