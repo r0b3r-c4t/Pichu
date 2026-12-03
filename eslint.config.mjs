@@ -9,7 +9,12 @@ export default tseslint.config(
   eslint.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    files: ['apps/api-gateway/**/*.ts', 'services/**/*.ts', 'packages/contracts/**/*.ts'],
+    files: [
+      'apps/api-gateway/**/*.ts',
+      'services/**/*.ts',
+      'packages/contracts/**/*.ts',
+      'packages/device-protocol/**/*.ts',
+    ],
     languageOptions: {
       globals: {
         process: 'readonly',

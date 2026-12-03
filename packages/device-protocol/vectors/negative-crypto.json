@@ -1,0 +1,46 @@
+{
+  "comment": "Negative cryptographic/canonicalization fixtures for cross-language consumers (TEST MATERIAL ONLY). Production must reject these classes. This package does not execute a C++ or mobile verifier.",
+  "cases": [
+    {
+      "id": "NEG-AUTHZ-TAMPER-BYTE",
+      "kind": "authz_tampered_byte",
+      "expected": "REJECT",
+      "description": "Flip one byte of the canonical authorization message; Ed25519 signature must fail."
+    },
+    {
+      "id": "NEG-AUTHZ-TRAILING-LF",
+      "kind": "trailing_lf",
+      "expected": "REJECT",
+      "description": "Canonical messages must not include a trailing LF; hash must diverge from authz-valid."
+    },
+    {
+      "id": "NEG-DELIMITER-INJECTION",
+      "kind": "delimiter_injection",
+      "field": "authorizationId",
+      "value": "bad\\nid",
+      "expected": "REJECT",
+      "description": "LF/control characters in opaque identifiers must fail closed before signing/verifying."
+    },
+    {
+      "id": "NEG-P256-HIGH-S",
+      "kind": "high_s_p256",
+      "expected": "REJECT_UNDER_LOW_S_POLICY",
+      "description": "Replace s with n-s on a valid PoP IEEE P1363 signature. Wire policy requires low-S; high-S must be rejected even if ECDSA math would accept it.",
+      "note": "signatureP1363Base64Url is filled by test/vector generation from pop-valid.json when present; consumers may derive n-s themselves.",
+      "signatureP1363Base64Url": ""
+    },
+    {
+      "id": "NEG-P256-DER-WIRE",
+      "kind": "der_wire",
+      "expected": "REJECT",
+      "description": "ECDSA DER encodings must not be accepted on the wire; only strict base64url 64-byte IEEE P1363."
+    },
+    {
+      "id": "NEG-DOMAIN-DOWNGRADE",
+      "kind": "protocol_version_downgrade",
+      "value": "pichu-device-state-report-v1",
+      "expected": "REJECT",
+      "description": "Cross-domain protocolVersion must not verify under offline-authz message builders."
+    }
+  ]
+}
