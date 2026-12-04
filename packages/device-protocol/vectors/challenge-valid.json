@@ -1,0 +1,23 @@
+{
+  "comment": "Valid device challenge vector (TEST KEYS ONLY)",
+  "payload": {
+    "protocolVersion": "pichu-offline-device-challenge-v1",
+    "authorizationHash": "sha256:26f87e421df7cdc9e05e6be8c024383d6a80539d26477a83478ff1af7bd6373e",
+    "authorizationId": "authz-test-0001",
+    "vehicleId": "507f1f77bcf86cd799439013",
+    "deviceId": "507f1f77bcf86cd799439014",
+    "deviceCredentialId": "507f1f77bcf86cd799439015",
+    "deviceCredentialFingerprint": "sha256:021836f555d0ecbf7007f8b5d00979465a13c518d0fb8b6943a1c8a4310fda62",
+    "phoneKeyId": "phone-key-p256-1",
+    "phoneKeyFingerprint": "sha256:09ba8b6118d23fffcbdf3f9868375081f55bbb92aeb4146c8a6e805116e27ea7",
+    "phoneNonce": "Y7_gxukxi--BOZmNkPpXzPiZUVN0W9pkuqM-apbl3fc",
+    "challenge": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "sessionId": "AAAAAAAAAAAAAAAAAAAAAA",
+    "securityEpoch": 7,
+    "challengeIssuedAt": 1700000010,
+    "challengeNotAfter": 1700000040,
+    "sessionNotAfter": 1700000310
+  },
+  "signature": "Ia59C_5bACQNcPUkET-a074jGZ4PVnxqJxziUh6VDltCcPPgybCat2uSRUMlu8WKo8c7Rs7RhR7lxo75IbSxBA",
+  "expected": "ACCEPT"
+}

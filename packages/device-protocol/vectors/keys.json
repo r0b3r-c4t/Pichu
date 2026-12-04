@@ -1,0 +1,18 @@
+{
+  "comment": "TEST KEYS ONLY for TKT-022 vectors. Never use in production. Ed25519 issuer/device, ECDSA P-256 phone.",
+  "issuer": {
+    "privatePem": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA96Drzsk7jerfWMGAt2bLFWwilleYgVRPgVfwtT78Eu\n-----END PRIVATE KEY-----\n",
+    "publicSpkiDerB64url": "MCowBQYDK2VwAyEAE98vEjkW2nS3uByoz1c0tkUrRb5sTaii69EY9SI8Ur0",
+    "fingerprint": "sha256:58b191d3fb7dc4817c7a33b506eef53c2d207a830cb99d0cc08755b21b813078"
+  },
+  "device": {
+    "privatePem": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIDaswZnC+jd6REScJ8olAMCRHKQ53QZKMmWCOx9mfIJS\n-----END PRIVATE KEY-----\n",
+    "publicSpkiDerB64url": "MCowBQYDK2VwAyEAXqnRUArAIa137LInpxLfQj_0MWuT1uS9IOZOq3JzVyM",
+    "fingerprint": "sha256:021836f555d0ecbf7007f8b5d00979465a13c518d0fb8b6943a1c8a4310fda62"
+  },
+  "phone": {
+    "privatePem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgGH2Qqi6KuNjRQ3+a\n6lcYVdksuoCuwaY+oq6Y81iC2aOhRANCAAT9ZlbcgRONYIkFJGAI2eHj5vDBCInR\nlTTXy1fwfYNWWvb1hZcJitVO5Kbj/N4ey2u5lIzg8cHc2lQAeXX7ChPv\n-----END PRIVATE KEY-----\n",
+    "publicSpkiDerB64url": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE_WZW3IETjWCJBSRgCNnh4-bwwQiJ0ZU018tX8H2DVlr29YWXCYrVTuSm4_zeHstruZSM4PHB3NpUAHl1-woT7w",
+    "fingerprint": "sha256:09ba8b6118d23fffcbdf3f9868375081f55bbb92aeb4146c8a6e805116e27ea7"
+  }
+}

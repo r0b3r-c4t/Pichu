@@ -1,0 +1,22 @@
+{
+  "comment": "Valid command vector (TEST KEYS ONLY)",
+  "payload": {
+    "protocolVersion": "pichu-offline-command-v1",
+    "transcriptHash": "sha256:de7ff97905950b2735ea42f520d17c6e98a7ec1867b388b010f6ae5c20b5b116",
+    "authorizationHash": "sha256:26f87e421df7cdc9e05e6be8c024383d6a80539d26477a83478ff1af7bd6373e",
+    "authorizationId": "authz-test-0001",
+    "sessionId": "AAAAAAAAAAAAAAAAAAAAAA",
+    "vehicleId": "507f1f77bcf86cd799439013",
+    "deviceId": "507f1f77bcf86cd799439014",
+    "phoneKeyId": "phone-key-p256-1",
+    "commandId": "cmd-0001",
+    "sequence": 0,
+    "moduleId": "507f1f77bcf86cd799439016",
+    "action": "OPEN",
+    "capabilityKey": "sunroof.main",
+    "capabilityVersion": 1,
+    "configurationVersion": 1
+  },
+  "signature": "qpOe-9XXeWK4m70kd88idfHF8mpMR_FxNRfWsQK2hoBzciAP4MG__jdp7fzQQ2R9VKdTy9aYMO01rL0fBmqI-w",
+  "expected": "ACCEPT"
+}

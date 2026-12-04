@@ -1,0 +1,22 @@
+{
+  "comment": "Valid PoP vector (TEST KEYS ONLY). Signature is low-S IEEE P1363; not compared byte-wise across signers.",
+  "payload": {
+    "protocolVersion": "pichu-offline-pop-v1",
+    "transcriptHash": "sha256:de7ff97905950b2735ea42f520d17c6e98a7ec1867b388b010f6ae5c20b5b116",
+    "authorizationHash": "sha256:26f87e421df7cdc9e05e6be8c024383d6a80539d26477a83478ff1af7bd6373e",
+    "authorizationId": "authz-test-0001",
+    "vehicleId": "507f1f77bcf86cd799439013",
+    "deviceId": "507f1f77bcf86cd799439014",
+    "deviceCredentialId": "507f1f77bcf86cd799439015",
+    "deviceCredentialFingerprint": "sha256:021836f555d0ecbf7007f8b5d00979465a13c518d0fb8b6943a1c8a4310fda62",
+    "phoneKeyId": "phone-key-p256-1",
+    "phoneKeyFingerprint": "sha256:09ba8b6118d23fffcbdf3f9868375081f55bbb92aeb4146c8a6e805116e27ea7",
+    "phoneNonce": "Y7_gxukxi--BOZmNkPpXzPiZUVN0W9pkuqM-apbl3fc",
+    "challenge": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "sessionId": "AAAAAAAAAAAAAAAAAAAAAA",
+    "securityEpoch": 7,
+    "sessionNotAfter": 1700000310
+  },
+  "signature": "1eJ4SItSAjIRJg2_oOtzEYaJTkrLXMrDSTVjNR0DXFZ9vG0-OL9p_GbdMT6pfoa9_-E9mnqtQXbodE-GHzuzQQ",
+  "expected": "ACCEPT"
+}
