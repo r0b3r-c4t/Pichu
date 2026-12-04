@@ -1,6 +1,9 @@
 import { createApp } from './app.js';
 import { loadEnvironment, parseInternalAuthKeyring, type Environment } from './config/env.js';
 import { closeDatabase, connectDatabase } from './database/connection.js';
+import { applyMobileIdentityMigration } from './database/migrations/tkt023-mobile-identity.js';
+import { assertMobileIdentityReady } from './database/mobile-readiness.js';
+import { MobileIdentityService } from './services/mobile-identity.service.js';
 import { ZodError } from 'zod';
 import mongoose from 'mongoose';
 import { MongoNonceStore } from '@pichu/internal-auth-adapters/mongodb';
@@ -50,6 +53,10 @@ const passwordRecoveryService = new PasswordRecoveryService({
   resetUrl: environment.PASSWORD_RESET_URL,
   tokenTtlMs: environment.PASSWORD_RESET_TOKEN_TTL_SECONDS * 1000,
 });
+const mobileIdentityService = new MobileIdentityService({
+  sessionService,
+  environment: environment.INTERNAL_AUTH_ENVIRONMENT!,
+});
 const internalNonceStore = new MongoNonceStore(() => {
   if (!mongoose.connection.db) throw new Error('Identity database is not connected');
   return mongoose.connection.db;
@@ -73,6 +80,11 @@ const app = createApp({
   cookieSecure: environment.NODE_ENV === 'production',
   cookieOrigin: new URL(environment.AUTH_COOKIE_ORIGIN).origin,
   passwordRecoveryService,
+  mobileIdentityService,
+  readinessCheck: async () => {
+    if (!mongoose.connection.db) throw new Error('Identity database is not connected');
+    await assertMobileIdentityReady(mongoose.connection.db);
+  },
   internalAuth: {
     environment: environment.INTERNAL_AUTH_ENVIRONMENT!,
     keyring: internalKeyring,
@@ -156,6 +168,15 @@ try {
   const { createNonceIndexes } = await import('@pichu/internal-auth-adapters/mongodb');
   await createNonceIndexes(mongoose.connection.db);
   app.log.info({ phase: 'internal-security-schema', status: 'ready' }, 'Startup phase completed');
+
+  // TKT-023: additive, idempotent migration (collections, indexes, user backfill). It aborts
+  // without changes when inconsistent data is found; readiness is then verified fail-closed.
+  app.log.info({ phase: 'mobile-identity-schema', status: 'migrating' }, 'Startup phase started');
+  await applyMobileIdentityMigration(mongoose.connection.db, {
+    log: (message) => app.log.info({ phase: 'mobile-identity-schema' }, message),
+  });
+  await assertMobileIdentityReady(mongoose.connection.db);
+  app.log.info({ phase: 'mobile-identity-schema', status: 'ready' }, 'Startup phase completed');
 
   if (!shutdownRequested) {
     startupPhase = 'HTTP server';

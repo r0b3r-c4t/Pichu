@@ -128,7 +128,23 @@ import {
   deviceDetailResponseSchema,
   gatewayErrorResponseSchema,
   healthResponseSchema,
+  mobileCompromiseRequestSchema,
+  mobileDeviceListQuerySchema,
+  mobileDeviceListResponseSchema,
+  mobileDeviceParamsSchema,
+  mobileDevicePatchRequestSchema,
+  mobileDeviceResponseSchema,
+  mobileRegistrationChallengeRequestSchema,
+  mobileRegistrationChallengeResponseSchema,
+  mobileRegistrationConfirmRequestSchema,
+  mobileRevokeRequestSchema,
+  mobileRotationChallengeRequestSchema,
+  mobileRotationChallengeResponseSchema,
+  mobileRotationConfirmRequestSchema,
+  mobileSecurityEventListQuerySchema,
+  mobileSecurityEventListResponseSchema,
 } from '@pichu/contracts';
+import type { z } from 'zod';
 import { InMemoryRateLimiter } from './lib/rate-limiter.js';
 
 const requestIds = new WeakMap<FastifyRequest, string>();
@@ -433,7 +449,10 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
     }
 
     if (request.url.startsWith('/health') || request.url.startsWith('/docs')) return;
-    const key = `${request.ip}:${request.url.startsWith('/api/auth') ? 'sensitive' : 'global'}`;
+    const sensitiveRoute =
+      request.url.startsWith('/api/auth') ||
+      (request.method !== 'GET' && request.url.startsWith('/api/me/mobile-devices'));
+    const key = `${request.ip}:${sensitiveRoute ? 'sensitive' : 'global'}`;
     const limit = key.endsWith('sensitive') ? env.SENSITIVE_RATE_LIMIT_MAX : env.RATE_LIMIT_MAX;
     const retryAfter = rateLimiter.consume(key, limit, env.RATE_LIMIT_WINDOW_SECONDS * 1000);
     if (retryAfter !== undefined) {
@@ -719,7 +738,11 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
         const value = request.headers[name];
         if (typeof value === 'string') headers[name] = value;
       }
+      // Identity validates the key again; the gateway only forwards a well-formed value.
+      const idempotency = idempotencyKeyInputSchema.safeParse(request.headers['idempotency-key']);
+      if (idempotency.success) headers['idempotency-key'] = idempotency.data;
       try {
+        // Identity performs exactly one attempt: mutating operations are never retried here.
         const response = await proxyRequest({
           url: `${env.IDENTITY_SERVICE_URL}${path}`,
           method,
@@ -996,6 +1019,224 @@ export function createApp(options: GatewayAppOptions = {}): FastifyInstance {
             message: 'Session not found',
           });
         return proxyIdentity(request, reply, 'DELETE', `/sessions/${request.params.sessionId}`);
+      },
+    );
+
+    // TKT-023: mobile identity. Identity owns authentication, step-up (current password),
+    // idempotency and every domain rule; the gateway validates transport shape and forwards the
+    // caller's JWT. It never derives or injects a user id and never retries these calls.
+    const mobileDeviceUpstream = (request: FastifyRequest, suffix = ''): string | undefined => {
+      const params = mobileDeviceParamsSchema.safeParse(request.params);
+      return params.success
+        ? `/me/mobile-devices/${params.data.mobileDeviceId}${suffix}`
+        : undefined;
+    };
+    const mobileQueryString = (
+      query: unknown,
+      schema: {
+        safeParse(value: unknown): { success: true; data: object } | { success: false };
+      },
+    ) => {
+      const parsed = schema.safeParse(query);
+      if (!parsed.success) return undefined;
+      const search = new URLSearchParams();
+      for (const [name, value] of Object.entries(parsed.data)) {
+        if (value !== undefined) search.set(name, String(value));
+      }
+      const text = search.toString();
+      return text ? `?${text}` : '';
+    };
+    const mobileAuthRequired = (request: FastifyRequest, reply: FastifyReply): boolean => {
+      const requestId = getRequestId(request);
+      if (extractUserId(request.headers.authorization, env.JWT_SECRET, env)) return true;
+      void sendProxyResult(reply, requestId, 401, {
+        message: 'Authentication required',
+        requestId,
+      });
+      return false;
+    };
+    const mobileBodyRoute = (options: {
+      method: 'POST' | 'PATCH';
+      url: string;
+      summary: string;
+      body: {
+        safeParse(value: unknown): { success: true; data: object } | { success: false };
+      };
+      idempotent: boolean;
+      successStatus: 200 | 201;
+      response: z.ZodType;
+      upstream: (request: FastifyRequest) => string | undefined;
+    }) =>
+      app.route({
+        method: options.method,
+        url: options.url,
+        schema: {
+          tags: ['Mobile identity'],
+          summary: options.summary,
+          security: [{ bearerAuth: [] }],
+          response: { [options.successStatus]: jsonSchema(options.response) },
+        },
+        handler: async (request, reply) => {
+          if (!mobileAuthRequired(request, reply)) return reply;
+          const requestId = getRequestId(request);
+          const upstream = options.upstream(request);
+          if (!upstream)
+            return sendProxyResult(reply, requestId, 404, { message: 'Mobile device not found' });
+          if (
+            options.idempotent &&
+            !idempotencyKeyInputSchema.safeParse(request.headers['idempotency-key']).success
+          )
+            return sendProxyResult(reply, requestId, 400, {
+              error: 'VALIDATION_ERROR',
+              message: 'A valid Idempotency-Key header is required',
+            });
+          const parsed = options.body.safeParse(request.body);
+          if (!parsed.success)
+            return sendProxyResult(reply, requestId, 400, {
+              error: 'VALIDATION_ERROR',
+              message: 'Invalid request',
+            });
+          return proxyIdentity(request, reply, options.method, upstream, parsed.data);
+        },
+      });
+
+    mobileBodyRoute({
+      method: 'POST',
+      url: '/api/me/mobile-devices/registration/challenge',
+      summary: 'Create a mobile registration challenge (password step-up)',
+      body: mobileRegistrationChallengeRequestSchema,
+      idempotent: false,
+      successStatus: 200,
+      response: mobileRegistrationChallengeResponseSchema,
+      upstream: () => '/me/mobile-devices/registration/challenge',
+    });
+    mobileBodyRoute({
+      method: 'POST',
+      url: '/api/me/mobile-devices/registration/confirm',
+      summary: 'Confirm mobile registration with proof of possession (Idempotency-Key required)',
+      body: mobileRegistrationConfirmRequestSchema,
+      idempotent: true,
+      successStatus: 201,
+      response: mobileDeviceResponseSchema,
+      upstream: () => '/me/mobile-devices/registration/confirm',
+    });
+    app.get(
+      '/api/me/mobile-devices',
+      {
+        schema: {
+          tags: ['Mobile identity'],
+          summary: 'List the caller mobile devices',
+          security: [{ bearerAuth: [] }],
+          response: { 200: jsonSchema(mobileDeviceListResponseSchema) },
+        },
+      },
+      async (request, reply) => {
+        if (!mobileAuthRequired(request, reply)) return reply;
+        const search = mobileQueryString(request.query, mobileDeviceListQuerySchema);
+        if (search === undefined)
+          return sendProxyResult(reply, getRequestId(request), 400, {
+            error: 'VALIDATION_ERROR',
+            message: 'Invalid request',
+          });
+        return proxyIdentity(request, reply, 'GET', `/me/mobile-devices${search}`);
+      },
+    );
+    app.get(
+      '/api/me/mobile-devices/:mobileDeviceId',
+      {
+        schema: {
+          tags: ['Mobile identity'],
+          summary: 'Read one mobile device',
+          security: [{ bearerAuth: [] }],
+          response: { 200: jsonSchema(mobileDeviceResponseSchema) },
+        },
+      },
+      async (request, reply) => {
+        if (!mobileAuthRequired(request, reply)) return reply;
+        const upstream = mobileDeviceUpstream(request);
+        if (!upstream)
+          return sendProxyResult(reply, getRequestId(request), 404, {
+            message: 'Mobile device not found',
+          });
+        return proxyIdentity(request, reply, 'GET', upstream);
+      },
+    );
+    mobileBodyRoute({
+      method: 'PATCH',
+      url: '/api/me/mobile-devices/:mobileDeviceId',
+      summary: 'Update mobile device metadata (Idempotency-Key required)',
+      body: mobileDevicePatchRequestSchema,
+      idempotent: true,
+      successStatus: 200,
+      response: mobileDeviceResponseSchema,
+      upstream: (request) => mobileDeviceUpstream(request),
+    });
+    mobileBodyRoute({
+      method: 'POST',
+      url: '/api/me/mobile-devices/:mobileDeviceId/credentials/rotate/challenge',
+      summary: 'Create a credential rotation challenge (password step-up)',
+      body: mobileRotationChallengeRequestSchema,
+      idempotent: false,
+      successStatus: 200,
+      response: mobileRotationChallengeResponseSchema,
+      upstream: (request) => mobileDeviceUpstream(request, '/credentials/rotate/challenge'),
+    });
+    mobileBodyRoute({
+      method: 'POST',
+      url: '/api/me/mobile-devices/:mobileDeviceId/credentials/rotate/confirm',
+      summary: 'Confirm credential rotation with dual proofs (Idempotency-Key required)',
+      body: mobileRotationConfirmRequestSchema,
+      idempotent: true,
+      successStatus: 200,
+      response: mobileDeviceResponseSchema,
+      upstream: (request) => mobileDeviceUpstream(request, '/credentials/rotate/confirm'),
+    });
+    mobileBodyRoute({
+      method: 'POST',
+      url: '/api/me/mobile-devices/:mobileDeviceId/revoke',
+      summary: 'Revoke a mobile device (password step-up, Idempotency-Key required)',
+      body: mobileRevokeRequestSchema,
+      idempotent: true,
+      successStatus: 200,
+      response: mobileDeviceResponseSchema,
+      upstream: (request) => mobileDeviceUpstream(request, '/revoke'),
+    });
+    mobileBodyRoute({
+      method: 'POST',
+      url: '/api/me/mobile-devices/:mobileDeviceId/compromise',
+      summary: 'Report a mobile device as compromised (password step-up, Idempotency-Key required)',
+      body: mobileCompromiseRequestSchema,
+      idempotent: true,
+      successStatus: 200,
+      response: mobileDeviceResponseSchema,
+      upstream: (request) => mobileDeviceUpstream(request, '/compromise'),
+    });
+    app.get(
+      '/api/me/mobile-devices/:mobileDeviceId/security-events',
+      {
+        schema: {
+          tags: ['Mobile identity'],
+          summary: 'List mobile device security events',
+          security: [{ bearerAuth: [] }],
+          response: { 200: jsonSchema(mobileSecurityEventListResponseSchema) },
+        },
+      },
+      async (request, reply) => {
+        if (!mobileAuthRequired(request, reply)) return reply;
+        const requestId = getRequestId(request);
+        const upstream = mobileDeviceUpstream(request, '/security-events');
+        if (!upstream)
+          return sendProxyResult(reply, requestId, 404, { message: 'Mobile device not found' });
+        const search = mobileQueryString(
+          request.query,
+          mobileSecurityEventListQuerySchema as unknown as typeof mobileDeviceListQuerySchema,
+        );
+        if (search === undefined)
+          return sendProxyResult(reply, requestId, 400, {
+            error: 'VALIDATION_ERROR',
+            message: 'Invalid request',
+          });
+        return proxyIdentity(request, reply, 'GET', `${upstream}${search}`);
       },
     );
 

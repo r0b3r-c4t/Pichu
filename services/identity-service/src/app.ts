@@ -1,8 +1,10 @@
 import Fastify, { LogController, type FastifyInstance } from 'fastify';
 import { Types } from 'mongoose';
 import cookie from '@fastify/cookie';
-import { healthRoutes } from './routes/health.js';
+import { createHealthRoutes } from './routes/health.js';
 import { createAuthRoutes } from './routes/auth.js';
+import { createMobileDeviceRoutes } from './routes/mobile-devices.js';
+import { MobileIdentityService } from './services/mobile-identity.service.js';
 import type { EmailProvider } from './email/email-provider.js';
 import {
   createMongooseEmailVerificationRepository,
@@ -43,6 +45,11 @@ export interface AppDependencies {
   cookieOrigin?: string;
   passwordRecoveryService?: PasswordRecoveryService;
   userProfileService?: UserProfileService;
+  /** Enables `/me/mobile-devices*` (needs `jwtService` + `sessionService`) and the internal lookup. */
+  mobileIdentityService?: MobileIdentityService;
+  /** Extra `/health/ready` requirement, e.g. `assertMobileIdentityReady`. Must throw if not ready. */
+  readinessCheck?: () => Promise<void>;
+  mobileRateLimit?: { limit: number; windowMs: number };
   internalAuth?: {
     environment: 'development' | 'test' | 'staging' | 'production';
     keyring: Keyring;
@@ -105,7 +112,7 @@ export function createApp(dependencies: AppDependencies = {}): FastifyInstance {
     });
   });
   void app.register(cookie);
-  void app.register(healthRoutes);
+  void app.register(createHealthRoutes({ readinessCheck: dependencies.readinessCheck }));
   void app.register(docsRoutes);
   const userProfileService = dependencies.userProfileService ?? new UserProfileService();
   if (dependencies.internalAuth) {
@@ -126,6 +133,11 @@ export function createApp(dependencies: AppDependencies = {}): FastifyInstance {
           method: 'GET',
           route: '/internal/users/:userId/verified',
           senders: ['vehicle-service', 'device-service'],
+        },
+        identityMobileUsableCredential: {
+          method: 'GET',
+          route: '/internal/users/:userId/mobile-devices/:mobileDeviceId/usable-credential',
+          senders: ['vehicle-service'],
         },
       },
       routes: async (scope) => {
@@ -181,6 +193,45 @@ export function createApp(dependencies: AppDependencies = {}): FastifyInstance {
             }
           },
         );
+        if (dependencies.mobileIdentityService) {
+          const mobileIdentityService = dependencies.mobileIdentityService;
+          scope.get<{ Params: { userId: string; mobileDeviceId: string } }>(
+            '/internal/users/:userId/mobile-devices/:mobileDeviceId/usable-credential',
+            { config: { internalOperation: 'identityMobileUsableCredential' } },
+            async (request, reply) => {
+              // Defense in depth on top of the policy: only the Vehicle service may ask.
+              if (getInternalPrincipal(request).sender !== 'vehicle-service')
+                return reply.code(403).send({ message: 'Internal request failed' });
+              const { userId, mobileDeviceId } = request.params;
+              if (!/^[a-f0-9]{24}$/.test(userId) || !/^[a-f0-9]{24}$/.test(mobileDeviceId))
+                return reply.code(400).send({ message: 'Internal request failed' });
+              // The end-user token must authenticate the same user the lookup is about.
+              const claims = await verifyInternalUser(
+                request,
+                dependencies.jwtService,
+                dependencies.sessionService,
+              );
+              if (!claims || claims.userId !== userId)
+                return reply.code(403).send({ message: 'Internal request failed' });
+              try {
+                const result = await mobileIdentityService.getUsableCredentialForInternal(
+                  userId,
+                  mobileDeviceId,
+                );
+                getInternalSignal(request).throwIfAborted();
+                if (!result) return reply.code(404).send({ message: 'Internal request failed' });
+                return result;
+              } catch (error) {
+                getInternalSignal(request).throwIfAborted();
+                request.log.error(
+                  { errorType: error instanceof Error ? error.name : 'UnknownError' },
+                  'Mobile usable-credential lookup failed',
+                );
+                return reply.code(503).send({ message: 'Internal request failed' });
+              }
+            },
+          );
+        }
       },
     });
   }
@@ -223,6 +274,20 @@ export function createApp(dependencies: AppDependencies = {}): FastifyInstance {
         cookieOrigin: dependencies.cookieOrigin,
         passwordRecoveryService: dependencies.passwordRecoveryService,
         userProfileService,
+      }),
+    );
+  }
+  if (
+    dependencies.mobileIdentityService &&
+    dependencies.jwtService &&
+    dependencies.sessionService
+  ) {
+    void app.register(
+      createMobileDeviceRoutes({
+        mobileIdentityService: dependencies.mobileIdentityService,
+        jwtService: dependencies.jwtService,
+        sessionService: dependencies.sessionService,
+        rateLimit: dependencies.mobileRateLimit,
       }),
     );
   }
