@@ -1,23 +1,48 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { checkDatabaseConnection } from '../database/connection.js';
 
-export const healthRoutes: FastifyPluginAsync = async (fastify) => {
-  fastify.get('/health', async () => ({ status: 'ok' }));
+export interface HealthRoutesOptions {
+  /**
+   * Additional readiness requirements (for example the TKT-023 migration and critical indexes).
+   * Must throw when the service is not ready. Liveness never calls it.
+   */
+  readinessCheck?: () => Promise<void>;
+}
 
-  fastify.get('/health/ready', async (_request, reply) => {
-    if (!(await checkDatabaseConnection())) {
-      return reply.code(503).send({ status: 'unready' });
-    }
-    return { status: 'ready' };
-  });
+export function createHealthRoutes({
+  readinessCheck,
+}: HealthRoutesOptions = {}): FastifyPluginAsync {
+  return async (fastify) => {
+    fastify.get('/health', async () => ({ status: 'ok' }));
 
-  fastify.get('/health/db', async (_request, reply) => {
-    const connected = await checkDatabaseConnection();
+    fastify.get('/health/ready', async (request, reply) => {
+      if (!(await checkDatabaseConnection())) {
+        return reply.code(503).send({ status: 'unready' });
+      }
+      if (readinessCheck) {
+        try {
+          await readinessCheck();
+        } catch (error) {
+          request.log.error(
+            { errorType: error instanceof Error ? error.name : 'UnknownError' },
+            'Readiness check failed',
+          );
+          return reply.code(503).send({ status: 'unready' });
+        }
+      }
+      return { status: 'ready' };
+    });
 
-    if (!connected) {
-      return reply.code(503).send({ message: 'Database unavailable' });
-    }
+    fastify.get('/health/db', async (_request, reply) => {
+      const connected = await checkDatabaseConnection();
 
-    return { status: 'ok', database: 'connected' };
-  });
-};
+      if (!connected) {
+        return reply.code(503).send({ message: 'Database unavailable' });
+      }
+
+      return { status: 'ok', database: 'connected' };
+    });
+  };
+}
+
+export const healthRoutes: FastifyPluginAsync = createHealthRoutes();

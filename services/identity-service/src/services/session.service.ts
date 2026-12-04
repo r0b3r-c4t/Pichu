@@ -195,20 +195,62 @@ export class SessionService {
     }
   }
 
-  async isSessionActive(sessionId: Types.ObjectId, userId: Types.ObjectId): Promise<boolean> {
+  /**
+   * `transaction` makes the check part of the caller's transaction snapshot so that session
+   * revocation and the guarded write are evaluated against the same state.
+   */
+  async isSessionActive(
+    sessionId: Types.ObjectId,
+    userId: Types.ObjectId,
+    transaction?: ClientSession,
+  ): Promise<boolean> {
     try {
-      const session = await this.sessionModel
+      const query = this.sessionModel
         .findOne({
           _id: sessionId,
           userId,
           revokedAt: null,
           expiresAt: { $gt: new Date() },
         })
-        .select({ revokedAt: 1, expiresAt: 1 })
-        .lean()
-        .exec();
+        .select({ revokedAt: 1, expiresAt: 1 });
+      if (transaction) query.session(transaction);
+      const session = await query.lean().exec();
       return Boolean(session);
     } catch {
+      throw new SessionServiceError();
+    }
+  }
+
+  /**
+   * CAS write on the Session document inside an active transaction. Used by mobile confirm/
+   * revoke paths so logout/revokeSession (which also writes Session) shares a write-set and
+   * cannot both commit over incompatible session states (closes snapshot write-skew).
+   *
+   * Returns false when the session is missing, revoked, or expired at the moment of the write.
+   */
+  async claimActiveSession(
+    sessionId: Types.ObjectId,
+    userId: Types.ObjectId,
+    transaction: ClientSession,
+    now = new Date(),
+  ): Promise<boolean> {
+    try {
+      if (!transaction.inTransaction()) {
+        throw new SessionServiceError();
+      }
+      const update = await this.sessionModel.updateOne(
+        {
+          _id: sessionId,
+          userId,
+          revokedAt: null,
+          expiresAt: { $gt: now },
+        },
+        { $set: { lastActivityAt: now } },
+        { session: transaction },
+      );
+      return update.matchedCount === 1;
+    } catch (error) {
+      if (error instanceof SessionServiceError) throw error;
       throw new SessionServiceError();
     }
   }

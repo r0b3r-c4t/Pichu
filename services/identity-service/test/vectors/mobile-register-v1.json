@@ -1,0 +1,18 @@
+{
+  "description": "TKT-023 register proof of possession (pichu-mobile-register-v1)",
+  "phonePrivateKeyPkcs8B64Url": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg-3BmAvj1IYXHOvFC4vOmmGQ5KhDyIUjnqDwQsvZUl9GhRANCAAQwHuprTbWzKCqZ8x6CmNZeHvymi0-QUIR2jVgEfH1XgYiHFSVq-Gchiqq0BAJdor4HdDTUh1Ct76UoncnBTnPX",
+  "input": {
+    "userId": "0123456789abcdef01234567",
+    "sessionId": "1123456789abcdef01234567",
+    "challengeId": "2123456789abcdef01234567",
+    "challenge": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "keyId": "mk_BBBBBBBBBBBBBBBBBBBBBB",
+    "phonePublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEMB7qa021sygqmfMegpjWXh78potPkFCEdo1YBHx9V4GIhxUlavhnIYqqtAQCXaK-B3Q01IdQre-lKJ3JwU5z1w",
+    "phoneKeyFingerprint": "sha256:bb431c07f97dda63885ec2c38de5d264492d73a30936b2c3ce2856c619eb425a",
+    "issuedAtUnix": 1800000000,
+    "notAfterUnix": 1800000300
+  },
+  "messageUtf8": "pichu-mobile-register-v1\nREGISTER\n0123456789abcdef01234567\n1123456789abcdef01234567\n2123456789abcdef01234567\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nmk_BBBBBBBBBBBBBBBBBBBBBB\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEMB7qa021sygqmfMegpjWXh78potPkFCEdo1YBHx9V4GIhxUlavhnIYqqtAQCXaK-B3Q01IdQre-lKJ3JwU5z1w\nsha256:bb431c07f97dda63885ec2c38de5d264492d73a30936b2c3ce2856c619eb425a\n1800000000\n1800000300",
+  "messageSha256Hex": "03e7bda70086ed6caddbc1836e86f0d206f20afd2c600e28fa94287b74f6fd5f",
+  "signature": "xL_CgJVS8Z2OVnXwnsTHMbYhCL3NpXLyL4YufGWeoOYZAjwaoIdzFSsll5umnYmFCZudv0-Qs9zMyjoV-foeLA"
+}

@@ -5,6 +5,7 @@ import { EmailTokenModel, type EmailToken } from '../models/email-token.model.js
 import { normalizeEmail, UserModel, type User } from '../models/user.model.js';
 import { generateOpaqueToken, hashToken } from '../security/crypto.js';
 import { hashPassword } from '../security/password.js';
+import { revokeAllMobileIdentitiesForAccountRecovery } from './mobile-recovery.js';
 import { SessionService } from './session.service.js';
 
 export interface PasswordRecoveryUser {
@@ -160,6 +161,8 @@ export interface PasswordRecoveryMongooseRepositoryDependencies {
   userModel?: Model<User>;
   emailTokenModel?: Model<EmailToken>;
   sessionService: SessionService;
+  /** Overridable for tests; defaults to the TKT-023 account-recovery revocation. */
+  revokeMobileIdentities?: typeof revokeAllMobileIdentitiesForAccountRecovery;
 }
 
 export function createMongoosePasswordRecoveryRepository(
@@ -167,6 +170,8 @@ export function createMongoosePasswordRecoveryRepository(
 ): PasswordRecoveryRepository {
   const userModel = dependencies.userModel ?? UserModel;
   const emailTokenModel = dependencies.emailTokenModel ?? EmailTokenModel;
+  const revokeMobileIdentities =
+    dependencies.revokeMobileIdentities ?? revokeAllMobileIdentitiesForAccountRecovery;
 
   if (userModel.db !== emailTokenModel.db) {
     throw new Error('Password recovery models must use the same Mongoose connection');
@@ -375,7 +380,9 @@ export function createMongoosePasswordRecoveryRepository(
                     passwordHash,
                     passwordRecoveryGeneration: null,
                   },
-                  $inc: { passwordRecoverySequence: 1 },
+                  // The account security generation invalidates every password step-up proof
+                  // (and pending mobile challenge) obtained before this reset.
+                  $inc: { passwordRecoverySequence: 1, accountSecurityGeneration: 1 },
                 },
                 { session: transaction },
               )
@@ -402,6 +409,12 @@ export function createMongoosePasswordRecoveryRepository(
               'password-reset',
               transaction,
             );
+            // Same transaction: a recovered account never keeps a phone credential that was
+            // trusted before the reset, and the reset cannot commit without revoking them.
+            await revokeMobileIdentities(token.userId, transaction, {
+              now,
+              bumpAccountSecurityGeneration: false,
+            });
             return true;
           },
           {

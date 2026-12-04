@@ -15,6 +15,10 @@ export interface User {
   verificationResendLockExpiresAt?: Date | null;
   passwordRecoverySequence: number;
   passwordRecoveryGeneration: number | null;
+  /** Binds step-up (password) proofs to the account's security state at the time of verification. */
+  accountSecurityGeneration: number;
+  /** User-level write barrier serializing mobile security mutations (see mobile-barrier.ts). */
+  mobileOpsRevision: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -99,6 +103,26 @@ const userSchema = new Schema<User>(
       validate: {
         validator: (value: number | null): boolean => value === null || Number.isInteger(value),
         message: 'passwordRecoveryGeneration must be a positive integer or null',
+      },
+    },
+    accountSecurityGeneration: {
+      type: Number,
+      required: true,
+      default: 1,
+      min: 1,
+      validate: {
+        validator: Number.isInteger,
+        message: 'accountSecurityGeneration must be an integer',
+      },
+    },
+    mobileOpsRevision: {
+      type: Number,
+      required: true,
+      default: 0,
+      min: 0,
+      validate: {
+        validator: Number.isInteger,
+        message: 'mobileOpsRevision must be an integer',
       },
     },
   },

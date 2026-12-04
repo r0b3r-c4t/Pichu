@@ -374,6 +374,9 @@ importers:
       '@pichu/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@pichu/device-protocol':
+        specifier: workspace:*
+        version: link:../../packages/device-protocol
       '@pichu/internal-auth':
         specifier: workspace:*
         version: link:../../packages/internal-auth
